@@ -1,4 +1,4 @@
-// senplayer-javdb-scrape.js v1.0 — LOON 脚本（http-request + http-response 共用）
+// senplayer-javdb-scrape.js v1.1 — LOON 脚本（http-request + http-response 共用）
 // 作用：SenPlayer 刮削走 scrape-sz.senmuse.com 的 /api/scrape/v1/match/batch，
 // 服务端按 TMDB 匹配，日本 AV 番号基本刮不出来。本脚本在 LOON MITM 后：
 //   · http-request 阶段：只把本次刮削请求里的番号条目暂存到 $persistentStore
@@ -9,14 +9,20 @@
 // 非番号条目、JavDB 查不到或请求失败时，一律保留原始响应，不影响正常影片刮削。
 // JavDB 结果按番号缓存 30 天；单次最多新查 12 个番号（其余下次刮削再补），
 // 避免批量刮削时脚本超时。全链路打 [JavDBScrape] 日志，LOON 脚本日志可查。
+//
+// v1.1（真机 10 部只返回 3 部、封面为空、演员/分类串到站点导航后修复）：
+// 详情字段只从 panel-block 信息面板解析（不再扫全页文本）；封面多路提取
+// （og:image / video-cover 图 / DMM 图片）；搜索词保留原始番号写法
+// （300MAAN-691、FC2-PPV-…）；请求暂存按条目 id 合并；失败番号重试一次；
+// 缓存键升 v2，作废 v1.0 的坏缓存。
 
 const JAVDB_BASE = 'https://javdb.com';
 const JAVDB_UA = 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1';
-const REQ_KEY = 'senplayer_javdb_req_v1';
-const CACHE_KEY = 'senplayer_javdb_cache_v1';
+const REQ_KEY = 'senplayer_javdb_req_v2';
+const CACHE_KEY = 'senplayer_javdb_cache_v2';
 const CACHE_TTL_MS = 30 * 24 * 3600 * 1000;
 const MAX_FETCH_PER_RUN = 12;
-const FETCH_CONCURRENCY = 3;
+const FETCH_CONCURRENCY = 2;
 
 function log() {
   console.log('[JavDBScrape] ' + Array.prototype.slice.call(arguments).join(' '));
@@ -58,7 +64,12 @@ function extractCodeFromText(text) {
   let m;
   while ((m = re.exec(up)) !== null) {
     const code = normalizeCode(m[1]);
-    if (code) return code;
+    if (code) {
+      // raw 保留原始写法（300MAAN-691、FC2-PPV-2962566），搜索时优先用它，
+      // JavDB 规范番号对这类前缀的保留口径与规范化不同。
+      const raw = m[1].replace(/[\s_]+/g, '-').replace(/-+/g, '-');
+      return { code: code, raw: raw };
+    }
   }
   return null;
 }
@@ -72,8 +83,8 @@ function extractCodeForItem(item) {
     texts.push(item.path);
   }
   for (let i = 0; i < texts.length; i++) {
-    const code = extractCodeFromText(texts[i]);
-    if (code) return code;
+    const found = extractCodeFromText(texts[i]);
+    if (found) return found;
   }
   return null;
 }
@@ -82,10 +93,10 @@ function codeItemsFromRequest(req) {
   const items = (req && Array.isArray(req.items)) ? req.items : [];
   items.forEach(function (item) {
     if (!item || !item.id) return;
-    const code = extractCodeForItem(item);
-    if (code) {
+    const found = extractCodeForItem(item);
+    if (found) {
       out.push({
-        id: item.id, code: code,
+        id: item.id, code: found.code, raw: found.raw,
         language: item.language || 'zh-CN',
         type: item.type || 'movie',
         query: item.query || '', path: item.path || ''
@@ -151,18 +162,18 @@ function fieldListValue(plain, labels) {
 function splitList(value) {
   return String(value || '').split(/[\s,、/]+/).map(function (x) { return x.trim(); }).filter(Boolean);
 }
-function codeVariants(code) {
+function codeVariants(code, raw) {
   const set = {};
-  set[code] = 1; set[code.replace('-', '')] = 1;
+  const add = function (v) { if (v) { set[v] = 1; set[v.replace(/-/g, '')] = 1; } };
+  add(code); add(raw);
   const m = code.match(/^(.*?)(\d+)$/);
-  if (m && m[2].length <= 4) {
-    const alt = m[1] + m[2].padStart(4, '0');
-    set[alt] = 1; set[alt.replace('-', '')] = 1;
-  }
+  if (m && m[2].length <= 4) add(m[1] + m[2].padStart(4, '0'));
+  const fc = code.match(/^FC2-(\d+)$/);
+  if (fc) add('FC2-PPV-' + fc[1]);
   return Object.keys(set);
 }
-function findDetailUrl(searchHtml, code) {
-  const variants = codeVariants(code);
+function findDetailUrl(searchHtml, code, raw) {
+  const variants = codeVariants(code, raw);
   const re = /href=["'](\/v\/[A-Za-z0-9]+)["']/g;
   const matches = [];
   let m;
@@ -177,38 +188,105 @@ function findDetailUrl(searchHtml, code) {
   }
   return null;
 }
+function absolutizeUrl(u) {
+  u = htmlUnescape(String(u || '')).trim();
+  if (!u) return '';
+  if (/^https?:\/\//i.test(u)) return u;
+  if (u.indexOf('//') === 0) return 'https:' + u;
+  if (u.charAt(0) === '/') return JAVDB_BASE + u;
+  return u;
+}
+function extractCover(html) {
+  const s = String(html || '');
+  let m = s.match(/property=["']og:image["'][^>]*content=["']([^"']+)["']/i)
+    || s.match(/content=["']([^"']+)["'][^>]*property=["']og:image["']/i);
+  if (m && m[1]) return absolutizeUrl(m[1]);
+  const imgRe = /<img\b[^>]*>/gi;
+  let tag, fallback = '';
+  while ((tag = imgRe.exec(s)) !== null) {
+    const t = tag[0];
+    const um = t.match(/(?:data-src|src)=["']([^"']+)["']/i);
+    if (!um) continue;
+    const url = absolutizeUrl(um[1]);
+    if (/video-cover/i.test(t)) return url;
+    if (!fallback && /(pics\.dmm\.co\.jp|dmm\.co\.jp|\/covers?\/|javdb)/i.test(url) && !/(logo|avatar|icon|sprite)/i.test(url)) fallback = url;
+  }
+  return fallback;
+}
+function parsePanelFields(html) {
+  // 只解析信息面板的 panel-block，避免扫到页眉导航（演員/有碼/無碼…）。
+  const fields = {};
+  const re = /<div[^>]*class=["'][^"']*panel-block[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi;
+  let m;
+  while ((m = re.exec(String(html || ''))) !== null) {
+    const chunk = m[1];
+    const sm = chunk.match(/<strong[^>]*>([\s\S]*?)<\/strong>/i);
+    if (!sm) continue;
+    const label = stripTags(sm[1]).replace(/[:：\s]+$/g, '').trim();
+    const valueHtml = chunk.slice(sm.index + sm[0].length);
+    const links = [];
+    const aRe = /<a\b[^>]*>([\s\S]*?)<\/a>/gi;
+    let am;
+    while ((am = aRe.exec(valueHtml)) !== null) {
+      const name = stripTags(am[1]).trim();
+      if (name) links.push(name);
+    }
+    const value = stripTags(valueHtml).replace(/\s+/g, ' ').trim();
+    if (label) fields[label] = { value: value, links: links };
+  }
+  return fields;
+}
+function panelValue(fields, labels) {
+  for (let i = 0; i < labels.length; i++) {
+    const f = fields[labels[i]];
+    if (f && f.value) return f.value;
+  }
+  return '';
+}
+function panelList(fields, labels) {
+  for (let i = 0; i < labels.length; i++) {
+    const f = fields[labels[i]];
+    if (f) return f.links.length ? f.links : splitList(f.value);
+  }
+  return [];
+}
 function parseDetail(detailHtml, code, detailUrl) {
   let title = pageTitle(detailHtml).replace(/\s*\|\s*JavDB.*$/i, '').trim();
   if (!title) {
     const h = String(detailHtml).match(/<h2[^>]*>([\s\S]*?)<\/h2>/i);
     if (h) title = htmlUnescape(h[1].replace(/<[^>]+>/g, '')).trim();
   }
-  const plain = stripTags(detailHtml);
-  const foundCode = normalizeCode(fieldValue(plain, ['番號', '番号']));
+  const fields = parsePanelFields(detailHtml);
+  const hasPanel = Object.keys(fields).length > 0;
+  // 面板缺失时退回文本解析，但只看番號标签之后的文本，避开页眉导航。
+  let plain = '';
+  if (!hasPanel) {
+    plain = stripTags(detailHtml);
+    const idx = plain.search(/番號\s*[:：]|番号\s*[:：]/);
+    if (idx > 0) plain = plain.slice(idx);
+  }
+  const getV = function (labels) { return hasPanel ? panelValue(fields, labels) : fieldValue(plain, labels); };
+  const getL = function (labels) { return hasPanel ? panelList(fields, labels) : splitList(fieldListValue(plain, labels)); };
+  const foundCode = normalizeCode(getV(['番號', '番号']));
   if (foundCode && foundCode !== code) return null; // 番号对不上，判失败
-  let cover = '';
-  let cm = String(detailHtml).match(/property=["']og:image["'][^>]*content=["']([^"']+)["']/i)
-    || String(detailHtml).match(/content=["']([^"']+)["'][^>]*property=["']og:image["']/i);
-  if (cm) cover = htmlUnescape(cm[1]);
-  const ratingRaw = fieldValue(plain, ['評分', '评分']);
+  const ratingRaw = getV(['評分', '评分']);
   let rating = null, ratingCount = 0;
   const rm = ratingRaw.match(/(\d+(?:\.\d+)?)/);
   if (rm) rating = parseFloat(rm[1]);
   const rcm = ratingRaw.match(/(\d+)\s*(?:人|票|評價|评价)/);
   if (rcm) ratingCount = parseInt(rcm[1], 10);
-  const runtimeRaw = fieldValue(plain, ['時長', '时长']);
-  const runtimeM = runtimeRaw.match(/(\d+)/);
+  const runtimeM = getV(['時長', '时长']).match(/(\d+)/);
   const slugM = String(detailUrl).match(/\/v\/([A-Za-z0-9]+)/);
   return {
     code: code,
     title: title || code,
-    cover: cover || '',
-    actors: splitList(fieldListValue(plain, ['演員', '演员'])),
-    studio: fieldValue(plain, ['片商', '製作商', '制作商', '發行商', '发行商', '發行']) || '',
-    director: fieldValue(plain, ['導演', '导演']) || '',
-    series: fieldValue(plain, ['系列']) || '',
-    releaseDate: (fieldValue(plain, ['日期']) || '').slice(0, 10),
-    categories: splitList(fieldListValue(plain, ['類別', '类别'])),
+    cover: extractCover(detailHtml),
+    actors: getL(['演員', '演员']),
+    studio: getV(['片商', '製作商', '制作商', '發行商', '发行商', '發行']) || '',
+    director: getV(['導演', '导演']) || '',
+    series: getV(['系列']) || '',
+    releaseDate: (getV(['日期']) || '').slice(0, 10),
+    categories: getL(['類別', '类别']),
     rating: rating, ratingCount: ratingCount,
     runtime: runtimeM ? parseInt(runtimeM[1], 10) : 0,
     detailUrl: detailUrl,
@@ -232,17 +310,21 @@ function getText(url, cb) {
     try { $httpClient.get(url, done); } catch (e2) { cb(0, ''); }
   }
 }
-function fetchJavDB(code, cb) {
-  const terms = [code];
+function fetchJavDB(code, raw, cb) {
+  const terms = [];
+  const addTerm = function (t) { if (t && terms.indexOf(t) < 0) terms.push(t); };
+  addTerm(raw); addTerm(code);
   const m = code.match(/^(.*?)(\d+)$/);
-  if (m && m[2].length < 4) terms.push(m[1] + m[2].padStart(4, '0'));
+  if (m && m[2].length < 4) addTerm(m[1] + m[2].padStart(4, '0'));
+  const fc = code.match(/^FC2-(\d+)$/);
+  if (fc) addTerm('FC2-PPV-' + fc[1]);
   let idx = 0;
   const tryTerm = function () {
     if (idx >= terms.length) return cb(null, 'notfound');
     const term = terms[idx++];
     getText(JAVDB_BASE + '/search?q=' + encodeURIComponent(term) + '&f=all', function (status, text) {
       if (pageFailed(status, text)) return cb(null, 'failed');
-      const detailUrl = findDetailUrl(text, code);
+      const detailUrl = findDetailUrl(text, code, raw);
       if (!detailUrl) return tryTerm();
       getText(detailUrl, function (status2, text2) {
         if (pageFailed(status2, text2)) return cb(null, 'failed');
@@ -331,7 +413,11 @@ function handleRequest() {
   const req = parseJSON(($request && $request.body) || '');
   const codeItems = codeItemsFromRequest(req);
   if (codeItems.length) {
-    storeWrite(REQ_KEY, { ts: Date.now(), items: codeItems });
+    // 按条目 id 合并暂存：多批刮削请求交错时不互相覆盖。
+    const stash = storeRead(REQ_KEY) || {};
+    const byId = (stash && stash.byId && typeof stash.byId === 'object') ? stash.byId : {};
+    codeItems.forEach(function (ci) { byId[ci.id] = ci; });
+    storeWrite(REQ_KEY, { ts: Date.now(), byId: byId });
     log('request stash codes=' + codeItems.map(function (x) { return x.code; }).join(','));
   }
   $done({});
@@ -340,17 +426,26 @@ function handleResponse() {
   const resp = parseJSON(($response && $response.body) || '');
   if (!resp || !resp.data) return $done({});
   let codeItems = codeItemsFromRequest(parseJSON(($request && $request.body) || ''));
+  let stashById = null;
   if (!codeItems.length) {
     const stash = storeRead(REQ_KEY);
-    if (stash && Array.isArray(stash.items) && Date.now() - (stash.ts || 0) < 120000) codeItems = stash.items;
+    if (stash && stash.byId && Date.now() - (stash.ts || 0) < 180000) {
+      stashById = stash.byId;
+      const resultIds = {};
+      (Array.isArray(resp.data.results) ? resp.data.results : []).forEach(function (r) { if (r && r.id) resultIds[r.id] = 1; });
+      codeItems = Object.keys(stashById).filter(function (id) { return resultIds[id]; }).map(function (id) { return stashById[id]; });
+      if (!codeItems.length) codeItems = Object.keys(stashById).map(function (id) { return stashById[id]; });
+    }
   }
   if (!codeItems.length) return $done({});
 
   const cache = storeRead(CACHE_KEY) || {};
   const metas = {}; // code -> meta
+  const rawByCode = {};
   const toFetch = [];
   const seen = {};
   codeItems.forEach(function (ci) {
+    rawByCode[ci.code] = ci.raw || ci.code;
     if (seen[ci.code]) return;
     seen[ci.code] = 1;
     const hit = cache[ci.code];
@@ -400,29 +495,44 @@ function handleResponse() {
       }
       replaced++;
     });
+    if (stashById) {
+      codeItems.forEach(function (ci) { delete stashById[ci.id]; });
+      storeWrite(REQ_KEY, { ts: Date.now(), byId: stashById });
+    }
     if (!replaced) { log('no javdb replacement'); return $done({}); }
     data.entitiesCount = Object.keys(data.entities).length;
-    data.identities = data.results.filter(function (r) { return r && r.entityKey; }).length;
+    // identities/files/units 是原始计数（未匹配时 identities 仍为条目数），保持不变。
     log('replaced=' + replaced + ' entities=' + data.entitiesCount);
     $done({ body: JSON.stringify(resp) });
   };
 
   if (!fetchList.length) return finish();
-  let active = 0, next = 0, finished = 0;
+  const failedCodes = [];
+  let active = 0, next = 0, finished = 0, retried = false;
   const pump = function () {
     while (active < FETCH_CONCURRENCY && next < fetchList.length) {
       const code = fetchList[next++];
       active++;
-      fetchJavDB(code, function (meta, status) {
+      fetchJavDB(code, rawByCode[code], function (meta, status) {
         active--; finished++;
-        log('javdb ' + code + ' ' + status);
+        log('javdb ' + code + ' ' + status + (meta ? ' cover=' + (meta.cover ? 'yes' : 'no') + ' actors=' + meta.actors.length : ''));
         if (meta) {
           metas[code] = meta;
           cache[code] = { ts: Date.now(), meta: meta };
           storeWrite(CACHE_KEY, cache);
+        } else if (status === 'failed') {
+          failedCodes.push(code);
         }
-        if (finished >= fetchList.length) finish();
-        else pump();
+        if (finished >= fetchList.length) {
+          if (!retried && failedCodes.length) {
+            retried = true;
+            log('retry failed=' + failedCodes.join(','));
+            fetchList.length = 0;
+            failedCodes.forEach(function (c) { fetchList.push(c); });
+            next = 0; finished = 0;
+            pump();
+          } else finish();
+        } else pump();
       });
     }
   };
