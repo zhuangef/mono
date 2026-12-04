@@ -1,4 +1,4 @@
-// senplayer-javdb-scrape.js v1.1 — LOON 脚本（http-request + http-response 共用）
+// senplayer-javdb-scrape.js v1.2 — LOON 脚本（http-request + http-response 共用）
 // 作用：SenPlayer 刮削走 scrape-sz.senmuse.com 的 /api/scrape/v1/match/batch，
 // 服务端按 TMDB 匹配，日本 AV 番号基本刮不出来。本脚本在 LOON MITM 后：
 //   · http-request 阶段：只把本次刮削请求里的番号条目暂存到 $persistentStore
@@ -15,6 +15,11 @@
 // （og:image / video-cover 图 / DMM 图片）；搜索词保留原始番号写法
 // （300MAAN-691、FC2-PPV-…）；请求暂存按条目 id 合并；失败番号重试一次；
 // 缓存键升 v2，作废 v1.0 的坏缓存。
+//
+// v1.2：分类不限数量；评分改 5 分制（voteAverage 与 ratings.scale=5）；
+// 封面补齐竖屏 poster（DMM ps 图）与横屏 backdrop（pl 图），backdrops
+// 艺术图列表填入封面；实体 revision 提升，促使 SenPlayer 刷新旧版
+// 无封面实体。
 
 const JAVDB_BASE = 'https://javdb.com';
 const JAVDB_UA = 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1';
@@ -144,7 +149,7 @@ function fieldListValue(plain, labels) {
         const values = [];
         const rest = lines[i].slice(labels[j].length).replace(/^[:： ]+/, '').trim();
         if (rest) values.push(rest);
-        for (let k = i + 1; k < lines.length && values.length < 20; k++) {
+        for (let k = i + 1; k < lines.length; k++) {
           if (!lines[k]) continue;
           let isLabel = false;
           for (let t = 0; t < ALL_LABELS.length; t++) {
@@ -353,9 +358,12 @@ function buildEntity(meta, item) {
   let voteAverage = 0;
   const ratings = [];
   if (meta.rating != null) {
-    voteAverage = meta.rating <= 5 ? Math.round(meta.rating * 20) / 10 : meta.rating;
-    ratings.push({ source: 'javdb', label: 'JavDB', value: voteAverage, score: Math.round(voteAverage * 10), votes: meta.ratingCount || 0, scale: 10 });
+    // JavDB 评分本身是 5 分制，原样使用（不再换算 10 分制）。
+    voteAverage = meta.rating <= 5 ? meta.rating : Math.round(meta.rating * 5) / 10;
+    ratings.push({ source: 'javdb', label: 'JavDB', value: voteAverage, score: Math.round(voteAverage * 20), votes: meta.ratingCount || 0, scale: 5 });
   }
+  const categories = [];
+  (meta.categories || []).forEach(function (name) { if (name && categories.indexOf(name) < 0) categories.push(name); });
   const overviewParts = [];
   if (meta.studio) overviewParts.push('片商：' + meta.studio);
   if (meta.series) overviewParts.push('系列：' + meta.series);
@@ -372,11 +380,11 @@ function buildEntity(meta, item) {
     overview: overviewParts.length ? overviewParts.join('\n') : (meta.title || meta.code),
     releaseDate: /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate || '') ? meta.releaseDate : '',
     year: year,
-    revision: 1,
+    revision: 2,
     popularity: 0,
     voteAverage: voteAverage,
     voteCount: meta.ratingCount || 0,
-    genres: (meta.categories || []).map(function (name, i) { return { id: 900001 + i, name: name }; }),
+    genres: categories.map(function (name, i) { return { id: 900001 + i, name: name }; }),
     detailed: true,
     keywords: [],
     runtime: meta.runtime || 0,
@@ -391,7 +399,7 @@ function buildEntity(meta, item) {
     videos: [],
     mediaId: fakeId,
     recommendations: [],
-    metadataSync: { schema: 1, revision: 'javdb-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
+    metadataSync: { schema: 1, revision: 'javdb-v12-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
     detailState: { resources: ['base', 'images', 'videos', 'recommendations', 'credits', 'ratings'], seasons: [], complete: true, updatedAt: new Date(now).toISOString() },
     detailSchema: 6,
     ratings: ratings
@@ -402,8 +410,17 @@ function buildEntity(meta, item) {
   const crew = meta.director
     ? [{ id: String(900000000 + hashNum(meta.director, 90000000)), name: meta.director, job: 'Director', department: 'Directing', image: null }]
     : [];
+  // DMM 封面有竖版小图（ps）与横版大图（pl）两种：poster 用 ps、backdrop 用 pl；
+  // 非 DMM 封面两者共用同一张。backdrops 艺术图列表填入横版封面。
+  let poster = meta.cover || null, backdrop = meta.cover || null;
+  if (meta.cover && /pl\.jpg$/i.test(meta.cover)) poster = meta.cover.replace(/pl\.jpg$/i, 'ps.jpg');
+  if (meta.cover && /ps\.jpg$/i.test(meta.cover)) backdrop = meta.cover.replace(/ps\.jpg$/i, 'pl.jpg');
   const images = meta.cover
-    ? { poster: meta.cover, backdrop: meta.cover, posterDetail: meta.cover, backdropDetail: meta.cover, logo: null, logoDetail: null, backdrops: [] }
+    ? {
+        poster: poster, backdrop: backdrop, posterDetail: poster, backdropDetail: backdrop,
+        logo: null, logoDetail: null,
+        backdrops: [{ detail: backdrop, width: 800, height: 538, aspectRatio: 1.487 }]
+      }
     : { poster: null, backdrop: null, posterDetail: null, backdropDetail: null, logo: null, logoDetail: null, backdrops: [] };
   return { entityKey: entityKey, item: entityItem, cast: cast, crew: crew, images: images };
 }
