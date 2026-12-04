@@ -1,0 +1,436 @@
+// senplayer-javdb-scrape.js v1.0 — LOON 脚本（http-request + http-response 共用）
+// 作用：SenPlayer 刮削走 scrape-sz.senmuse.com 的 /api/scrape/v1/match/batch，
+// 服务端按 TMDB 匹配，日本 AV 番号基本刮不出来。本脚本在 LOON MITM 后：
+//   · http-request 阶段：只把本次刮削请求里的番号条目暂存到 $persistentStore
+//     （http-response 阶段未必能读到请求体），请求本身原样放行；
+//   · http-response 阶段：对番号条目查 JavDB（搜索页精确匹配番号 -> 详情页解析），
+//     把 JavDB 的标题/封面/演员/导演/片商/日期/时长/分类/评分组装成与 TMDB
+//     实体相同的结构，替换进 match/batch 响应，SenPlayer 即可刮削出番号影片。
+// 非番号条目、JavDB 查不到或请求失败时，一律保留原始响应，不影响正常影片刮削。
+// JavDB 结果按番号缓存 30 天；单次最多新查 12 个番号（其余下次刮削再补），
+// 避免批量刮削时脚本超时。全链路打 [JavDBScrape] 日志，LOON 脚本日志可查。
+
+const JAVDB_BASE = 'https://javdb.com';
+const JAVDB_UA = 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1';
+const REQ_KEY = 'senplayer_javdb_req_v1';
+const CACHE_KEY = 'senplayer_javdb_cache_v1';
+const CACHE_TTL_MS = 30 * 24 * 3600 * 1000;
+const MAX_FETCH_PER_RUN = 12;
+const FETCH_CONCURRENCY = 3;
+
+function log() {
+  console.log('[JavDBScrape] ' + Array.prototype.slice.call(arguments).join(' '));
+}
+function storeRead(key) {
+  try {
+    const v = $persistentStore.read(key);
+    return v ? JSON.parse(v) : null;
+  } catch (e) { return null; }
+}
+function storeWrite(key, obj) {
+  try { return $persistentStore.write(JSON.stringify(obj), key); } catch (e) { return false; }
+}
+function parseJSON(text) {
+  try { return JSON.parse(text); } catch (e) { return null; }
+}
+
+// ---------- 番号识别（口径同 JavDB 补全工具：数字前缀不保留、数字补 3 位） ----------
+const NOISE_LETTERS = {
+  H264: 1, H265: 1, X264: 1, X265: 1, HEVC: 1, AVC: 1, AAC: 1, AC3: 1, DTS: 1,
+  '1080P': 1, '720P': 1, '2160P': 1, '4K': 1, '2K': 1, LTX: 1, '98T': 1,
+  HD: 1, FHD: 1, UHD: 1, WEBDL: 1, BLURAY: 1, MP4: 1, MKV: 1, AVI: 1,
+  WMV: 1, CD: 1, PART: 1, FPS: 1, HDR: 1
+};
+function normalizeCode(raw) {
+  const s = String(raw || '').trim().toUpperCase().replace(/[\s_]+/g, '');
+  let m = s.match(/^FC2-?(?:PPV-?)?(\d+)$/);
+  if (m) return 'FC2-' + parseInt(m[1], 10);
+  m = s.match(/^(.*?)(\d+)$/);
+  if (!m) return null;
+  const letters = m[1].replace(/[^A-Z0-9]/g, '').replace(/^\d+/, '');
+  if (letters.length < 2 || !/[A-Z]/.test(letters) || NOISE_LETTERS[letters]) return null;
+  return letters + '-' + String(parseInt(m[2], 10)).padStart(3, '0');
+}
+function extractCodeFromText(text) {
+  if (!text) return null;
+  const up = String(text).toUpperCase();
+  const re = /(FC2[-_ ]?(?:PPV[-_ ]?)?\d{5,}|[A-Z0-9]{2,}[-_ ]\d{2,5}|[A-Z]{2,}\d{2,5})/g;
+  let m;
+  while ((m = re.exec(up)) !== null) {
+    const code = normalizeCode(m[1]);
+    if (code) return code;
+  }
+  return null;
+}
+function extractCodeForItem(item) {
+  const texts = [];
+  if (item.query) texts.push(item.query);
+  if (Array.isArray(item.queries)) texts.push.apply(texts, item.queries);
+  if (item.path) {
+    const parts = String(item.path).split('/');
+    texts.push(parts[parts.length - 1]);
+    texts.push(item.path);
+  }
+  for (let i = 0; i < texts.length; i++) {
+    const code = extractCodeFromText(texts[i]);
+    if (code) return code;
+  }
+  return null;
+}
+function codeItemsFromRequest(req) {
+  const out = [];
+  const items = (req && Array.isArray(req.items)) ? req.items : [];
+  items.forEach(function (item) {
+    if (!item || !item.id) return;
+    const code = extractCodeForItem(item);
+    if (code) {
+      out.push({
+        id: item.id, code: code,
+        language: item.language || 'zh-CN',
+        type: item.type || 'movie',
+        query: item.query || '', path: item.path || ''
+      });
+    }
+  });
+  return out;
+}
+
+// ---------- JavDB 页面解析（移植自 JavDB 补全工具的已验证口径） ----------
+function htmlUnescape(s) {
+  return String(s || '')
+    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, ' ');
+}
+function stripTags(text) {
+  return htmlUnescape(String(text || '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|span|a|strong)>/gi, '\n')
+    .replace(/<[^>]+>/g, ''));
+}
+function pageTitle(text) {
+  const m = String(text || '').match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  return m ? htmlUnescape(m[1].replace(/<[^>]+>/g, '')).trim() : '';
+}
+const ALL_LABELS = ['番號', '番号', '日期', '片商', '製作商', '制作商', '發行商', '发行商', '發行', '演員', '演员', '類別', '类别', '評分', '评分', '導演', '导演', '系列', '時長', '时长'];
+function fieldValue(plain, labels) {
+  const lines = String(plain || '').split('\n').map(function (x) { return x.trim(); });
+  for (let i = 0; i < lines.length; i++) {
+    for (let j = 0; j < labels.length; j++) {
+      if (lines[i].indexOf(labels[j]) === 0) {
+        const rest = lines[i].slice(labels[j].length).replace(/^[:： ]+/, '').trim();
+        if (rest) return rest;
+        for (let k = i + 1; k < lines.length; k++) if (lines[k]) return lines[k];
+      }
+    }
+  }
+  return '';
+}
+function fieldListValue(plain, labels) {
+  const lines = String(plain || '').split('\n').map(function (x) { return x.trim(); });
+  for (let i = 0; i < lines.length; i++) {
+    for (let j = 0; j < labels.length; j++) {
+      if (lines[i].indexOf(labels[j]) === 0) {
+        const values = [];
+        const rest = lines[i].slice(labels[j].length).replace(/^[:： ]+/, '').trim();
+        if (rest) values.push(rest);
+        for (let k = i + 1; k < lines.length && values.length < 20; k++) {
+          if (!lines[k]) continue;
+          let isLabel = false;
+          for (let t = 0; t < ALL_LABELS.length; t++) {
+            if (lines[k] === ALL_LABELS[t] || lines[k].indexOf(ALL_LABELS[t] + ':') === 0 || lines[k].indexOf(ALL_LABELS[t] + '：') === 0) { isLabel = true; break; }
+          }
+          if (isLabel) break;
+          values.push(lines[k]);
+        }
+        return values.join(' ');
+      }
+    }
+  }
+  return '';
+}
+function splitList(value) {
+  return String(value || '').split(/[\s,、/]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+}
+function codeVariants(code) {
+  const set = {};
+  set[code] = 1; set[code.replace('-', '')] = 1;
+  const m = code.match(/^(.*?)(\d+)$/);
+  if (m && m[2].length <= 4) {
+    const alt = m[1] + m[2].padStart(4, '0');
+    set[alt] = 1; set[alt.replace('-', '')] = 1;
+  }
+  return Object.keys(set);
+}
+function findDetailUrl(searchHtml, code) {
+  const variants = codeVariants(code);
+  const re = /href=["'](\/v\/[A-Za-z0-9]+)["']/g;
+  const matches = [];
+  let m;
+  while ((m = re.exec(searchHtml)) !== null) matches.push({ path: m[1], index: m.index });
+  for (let i = 0; i < matches.length; i++) {
+    const end = i + 1 < matches.length ? matches[i + 1].index : searchHtml.length;
+    const chunk = searchHtml.slice(matches[i].index, end);
+    const plainNorm = htmlUnescape(chunk.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, '').toUpperCase();
+    for (let j = 0; j < variants.length; j++) {
+      if (plainNorm.indexOf(variants[j]) >= 0) return JAVDB_BASE + matches[i].path;
+    }
+  }
+  return null;
+}
+function parseDetail(detailHtml, code, detailUrl) {
+  let title = pageTitle(detailHtml).replace(/\s*\|\s*JavDB.*$/i, '').trim();
+  if (!title) {
+    const h = String(detailHtml).match(/<h2[^>]*>([\s\S]*?)<\/h2>/i);
+    if (h) title = htmlUnescape(h[1].replace(/<[^>]+>/g, '')).trim();
+  }
+  const plain = stripTags(detailHtml);
+  const foundCode = normalizeCode(fieldValue(plain, ['番號', '番号']));
+  if (foundCode && foundCode !== code) return null; // 番号对不上，判失败
+  let cover = '';
+  let cm = String(detailHtml).match(/property=["']og:image["'][^>]*content=["']([^"']+)["']/i)
+    || String(detailHtml).match(/content=["']([^"']+)["'][^>]*property=["']og:image["']/i);
+  if (cm) cover = htmlUnescape(cm[1]);
+  const ratingRaw = fieldValue(plain, ['評分', '评分']);
+  let rating = null, ratingCount = 0;
+  const rm = ratingRaw.match(/(\d+(?:\.\d+)?)/);
+  if (rm) rating = parseFloat(rm[1]);
+  const rcm = ratingRaw.match(/(\d+)\s*(?:人|票|評價|评价)/);
+  if (rcm) ratingCount = parseInt(rcm[1], 10);
+  const runtimeRaw = fieldValue(plain, ['時長', '时长']);
+  const runtimeM = runtimeRaw.match(/(\d+)/);
+  const slugM = String(detailUrl).match(/\/v\/([A-Za-z0-9]+)/);
+  return {
+    code: code,
+    title: title || code,
+    cover: cover || '',
+    actors: splitList(fieldListValue(plain, ['演員', '演员'])),
+    studio: fieldValue(plain, ['片商', '製作商', '制作商', '發行商', '发行商', '發行']) || '',
+    director: fieldValue(plain, ['導演', '导演']) || '',
+    series: fieldValue(plain, ['系列']) || '',
+    releaseDate: (fieldValue(plain, ['日期']) || '').slice(0, 10),
+    categories: splitList(fieldListValue(plain, ['類別', '类别'])),
+    rating: rating, ratingCount: ratingCount,
+    runtime: runtimeM ? parseInt(runtimeM[1], 10) : 0,
+    detailUrl: detailUrl,
+    slug: slugM ? slugM[1] : code
+  };
+}
+function pageFailed(status, text) {
+  if (status !== 200 || !text) return true;
+  if (/Attention Required|Sorry, you have been blocked|Just a moment/.test(text)) return true;
+  if (pageTitle(text).trim() === '登入') return true;
+  return false;
+}
+function getText(url, cb) {
+  const done = function (err, resp, data) {
+    if (err) return cb(0, '');
+    cb(resp && resp.status ? resp.status : 0, data || '');
+  };
+  try {
+    $httpClient.get({ url: url, headers: { 'User-Agent': JAVDB_UA, 'Accept-Language': 'zh-TW,zh;q=0.9' } }, done);
+  } catch (e) {
+    try { $httpClient.get(url, done); } catch (e2) { cb(0, ''); }
+  }
+}
+function fetchJavDB(code, cb) {
+  const terms = [code];
+  const m = code.match(/^(.*?)(\d+)$/);
+  if (m && m[2].length < 4) terms.push(m[1] + m[2].padStart(4, '0'));
+  let idx = 0;
+  const tryTerm = function () {
+    if (idx >= terms.length) return cb(null, 'notfound');
+    const term = terms[idx++];
+    getText(JAVDB_BASE + '/search?q=' + encodeURIComponent(term) + '&f=all', function (status, text) {
+      if (pageFailed(status, text)) return cb(null, 'failed');
+      const detailUrl = findDetailUrl(text, code);
+      if (!detailUrl) return tryTerm();
+      getText(detailUrl, function (status2, text2) {
+        if (pageFailed(status2, text2)) return cb(null, 'failed');
+        const meta = parseDetail(text2, code, detailUrl);
+        if (!meta) return cb(null, 'failed');
+        cb(meta, 'ok');
+      });
+    });
+  };
+  tryTerm();
+}
+
+// ---------- 组装成 SenPlayer 刮削实体（结构同抓包里的 TMDB 实体） ----------
+function hashNum(str, mod) {
+  let h = 0;
+  const s = String(str || '');
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % mod;
+  return h;
+}
+function buildEntity(meta, item) {
+  const language = item.language || 'zh-CN';
+  const fakeId = 900000000 + hashNum(meta.code, 90000000);
+  const entityKey = 'tmdb:movie:' + fakeId + ':' + language;
+  const yearM = String(meta.releaseDate || '').match(/^(\d{4})-/);
+  const year = yearM ? parseInt(yearM[1], 10) : 0;
+  let voteAverage = 0;
+  const ratings = [];
+  if (meta.rating != null) {
+    voteAverage = meta.rating <= 5 ? Math.round(meta.rating * 20) / 10 : meta.rating;
+    ratings.push({ source: 'javdb', label: 'JavDB', value: voteAverage, score: Math.round(voteAverage * 10), votes: meta.ratingCount || 0, scale: 10 });
+  }
+  const overviewParts = [];
+  if (meta.studio) overviewParts.push('片商：' + meta.studio);
+  if (meta.series) overviewParts.push('系列：' + meta.series);
+  if (meta.director) overviewParts.push('导演：' + meta.director);
+  if (meta.actors && meta.actors.length) overviewParts.push('演员：' + meta.actors.join('、'));
+  const now = Date.now();
+  const entityItem = {
+    provider: 'tmdb',
+    providerId: String(fakeId),
+    type: 'movie',
+    language: language,
+    title: meta.title || meta.code,
+    originalTitle: meta.title || meta.code,
+    overview: overviewParts.length ? overviewParts.join('\n') : (meta.title || meta.code),
+    releaseDate: /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate || '') ? meta.releaseDate : '',
+    year: year,
+    revision: 1,
+    popularity: 0,
+    voteAverage: voteAverage,
+    voteCount: meta.ratingCount || 0,
+    genres: (meta.categories || []).map(function (name, i) { return { id: 900001 + i, name: name }; }),
+    detailed: true,
+    keywords: [],
+    runtime: meta.runtime || 0,
+    status: 'Released',
+    tagline: meta.series || meta.studio || meta.code,
+    homepage: '',
+    externalIds: { javdb: meta.slug || meta.code },
+    externalUrls: [{ name: 'JavDB', url: meta.detailUrl }],
+    numberOfSeasons: 0,
+    numberOfEpisodes: 0,
+    seasons: [],
+    videos: [],
+    mediaId: fakeId,
+    recommendations: [],
+    metadataSync: { schema: 1, revision: 'javdb-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
+    detailState: { resources: ['base', 'images', 'videos', 'recommendations', 'credits', 'ratings'], seasons: [], complete: true, updatedAt: new Date(now).toISOString() },
+    detailSchema: 6,
+    ratings: ratings
+  };
+  const cast = (meta.actors || []).map(function (name, i) {
+    return { id: String(900000000 + hashNum(name, 90000000)), name: name, character: '', image: null, order: i };
+  });
+  const crew = meta.director
+    ? [{ id: String(900000000 + hashNum(meta.director, 90000000)), name: meta.director, job: 'Director', department: 'Directing', image: null }]
+    : [];
+  const images = meta.cover
+    ? { poster: meta.cover, backdrop: meta.cover, posterDetail: meta.cover, backdropDetail: meta.cover, logo: null, logoDetail: null, backdrops: [] }
+    : { poster: null, backdrop: null, posterDetail: null, backdropDetail: null, logo: null, logoDetail: null, backdrops: [] };
+  return { entityKey: entityKey, item: entityItem, cast: cast, crew: crew, images: images };
+}
+
+// ---------- 主流程 ----------
+function handleRequest() {
+  const req = parseJSON(($request && $request.body) || '');
+  const codeItems = codeItemsFromRequest(req);
+  if (codeItems.length) {
+    storeWrite(REQ_KEY, { ts: Date.now(), items: codeItems });
+    log('request stash codes=' + codeItems.map(function (x) { return x.code; }).join(','));
+  }
+  $done({});
+}
+function handleResponse() {
+  const resp = parseJSON(($response && $response.body) || '');
+  if (!resp || !resp.data) return $done({});
+  let codeItems = codeItemsFromRequest(parseJSON(($request && $request.body) || ''));
+  if (!codeItems.length) {
+    const stash = storeRead(REQ_KEY);
+    if (stash && Array.isArray(stash.items) && Date.now() - (stash.ts || 0) < 120000) codeItems = stash.items;
+  }
+  if (!codeItems.length) return $done({});
+
+  const cache = storeRead(CACHE_KEY) || {};
+  const metas = {}; // code -> meta
+  const toFetch = [];
+  const seen = {};
+  codeItems.forEach(function (ci) {
+    if (seen[ci.code]) return;
+    seen[ci.code] = 1;
+    const hit = cache[ci.code];
+    if (hit && hit.meta && Date.now() - (hit.ts || 0) < CACHE_TTL_MS) metas[ci.code] = hit.meta;
+    else toFetch.push(ci.code);
+  });
+  const fetchList = toFetch.slice(0, MAX_FETCH_PER_RUN);
+  if (toFetch.length > fetchList.length) log('fetch capped total=' + toFetch.length + ' fetch=' + fetchList.length);
+
+  const finish = function () {
+    const data = resp.data;
+    if (!Array.isArray(data.results)) data.results = [];
+    if (!data.entities || typeof data.entities !== 'object') data.entities = {};
+    if (!Array.isArray(data.components)) data.components = [];
+    const resultById = {};
+    data.results.forEach(function (r) { if (r && r.id) resultById[r.id] = r; });
+    let replaced = 0;
+    codeItems.forEach(function (ci) {
+      const meta = metas[ci.code];
+      if (!meta) return;
+      const built = buildEntity(meta, ci);
+      const castIdx = data.components.push(built.cast) - 1;
+      const crewIdx = data.components.push(built.crew) - 1;
+      const imagesIdx = data.components.push(built.images) - 1;
+      data.entities[built.entityKey] = {
+        item: built.item,
+        components: [
+          { name: 'cast', index: castIdx },
+          { name: 'crew', index: crewIdx },
+          { name: 'images', index: imagesIdx }
+        ]
+      };
+      let result = resultById[ci.id];
+      const oldKey = result && result.entityKey;
+      if (!result) {
+        result = { id: ci.id, source: 'identity_mapping', cache: { state: 'miss' }, entityKey: built.entityKey };
+        data.results.push(result);
+        resultById[ci.id] = result;
+      } else {
+        result.entityKey = built.entityKey;
+        if (!result.source) result.source = 'identity_mapping';
+        if (!result.cache) result.cache = { state: 'miss' };
+      }
+      if (oldKey && oldKey !== built.entityKey) {
+        const stillUsed = data.results.some(function (r) { return r && r.entityKey === oldKey; });
+        if (!stillUsed) delete data.entities[oldKey];
+      }
+      replaced++;
+    });
+    if (!replaced) { log('no javdb replacement'); return $done({}); }
+    data.entitiesCount = Object.keys(data.entities).length;
+    data.identities = data.results.filter(function (r) { return r && r.entityKey; }).length;
+    log('replaced=' + replaced + ' entities=' + data.entitiesCount);
+    $done({ body: JSON.stringify(resp) });
+  };
+
+  if (!fetchList.length) return finish();
+  let active = 0, next = 0, finished = 0;
+  const pump = function () {
+    while (active < FETCH_CONCURRENCY && next < fetchList.length) {
+      const code = fetchList[next++];
+      active++;
+      fetchJavDB(code, function (meta, status) {
+        active--; finished++;
+        log('javdb ' + code + ' ' + status);
+        if (meta) {
+          metas[code] = meta;
+          cache[code] = { ts: Date.now(), meta: meta };
+          storeWrite(CACHE_KEY, cache);
+        }
+        if (finished >= fetchList.length) finish();
+        else pump();
+      });
+    }
+  };
+  pump();
+}
+
+if (typeof $response === 'undefined' || !$response || typeof $response.body === 'undefined') {
+  handleRequest();
+} else {
+  handleResponse();
+}
