@@ -1,4 +1,4 @@
-// senplayer-javdb-scrape.js v2.7 — LOON 脚本（http-request + http-response 共用）
+// senplayer-javdb-scrape.js v2.8 — LOON 脚本（http-request + http-response 共用）
 // 作用：SenPlayer 刮削走 scrape-sz.senmuse.com 的 /api/scrape/v1/match/batch，
 // 服务端按 TMDB 匹配，日本 AV 番号基本刮不出来。本脚本在 LOON MITM 后：
 //   · http-request 阶段：只把本次刮削请求里的番号条目暂存到 $persistentStore
@@ -86,6 +86,11 @@
 // v2.7：covers 回退只限 poster，演员头像/预览图取图失败不以横图
 // 补位；JavDB 评分改回原位置（ratings，10 分制）；路径加 -v27
 // 后缀，revision 提升。
+//
+// v2.8（Safari 核对）：FC2 搜索/详情未登录跳登入页，但纯数字
+// 搜索可达卡片；FC2 改纯数字优先搜索，详情被登入墙拦时以搜索
+// 卡片（标题/日期/评分/封面）组装实体；路径加 -v28 后缀，
+// revision 提升。
 
 const JAVDB_BASE = 'https://javdb.com';
 const JAVDB_UA = 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1';
@@ -432,13 +437,45 @@ function extractSearchThumb(searchHtml, detailUrl) {
   const last = imgs[imgs.length - 1].match(/src=["']([^"']+)["']/i);
   return last ? absolutizeUrl(last[1]) : null;
 }
+function parseSearchCard(searchHtml, detailUrl, code) {
+  const pathM = String(detailUrl).match(/\/v\/[A-Za-z0-9]+/);
+  if (!pathM) return null;
+  const idx = searchHtml.indexOf(pathM[0]);
+  if (idx < 0) return null;
+  const rest = searchHtml.slice(idx + pathM[0].length);
+  const nextM = rest.match(/href=["']\/v\/[A-Za-z0-9]+["']/);
+  const chunk = searchHtml.slice(idx, nextM ? idx + pathM[0].length + nextM.index : searchHtml.length);
+  const plain = stripTags(chunk);
+  let title = '';
+  const tm = chunk.match(/<strong[^>]*>[\s\S]*?<\/strong>([\s\S]*?)<\/div>/i);
+  if (tm) title = stripTags(tm[1]).trim();
+  if (!title) {
+    title = plain.replace(code, '').replace(/FC2-PPV-\d+/i, '').replace(/\d{4}-\d{2}-\d{2}/, '').replace(/\d+(?:\.\d+)?\s*分[^\s]*/, '').replace(/\s+/g, ' ').trim();
+  }
+  const dm = plain.match(/(\d{4}-\d{2}-\d{2})/);
+  const rm = plain.match(/(\d+(?:\.\d+)?)\s*分/);
+  const rcm = plain.match(/由\s*(\d+)\s*人/);
+  const slugM = String(detailUrl).match(/\/v\/([A-Za-z0-9]+)/);
+  return {
+    code: code,
+    title: title || code,
+    cover: extractSearchThumb(searchHtml, detailUrl) || '',
+    previews: [], actorImages: {}, actorGenders: {}, actors: [],
+    studio: '', director: '', series: '',
+    releaseDate: dm ? dm[1] : '', categories: [],
+    rating: rm ? parseFloat(rm[1]) : null, ratingCount: rcm ? parseInt(rcm[1], 10) : 0,
+    runtime: 0, detailUrl: detailUrl, slug: slugM ? slugM[1] : code
+  };
+}
 function thumbsUrl(url) {
   return url && url.indexOf('/covers/') >= 0 ? url.replace('/covers/', '/thumbs/') : null;
 }
 function fetchJavDB(code, raw, cb) {
   const terms = [];
   const addTerm = function (t) { if (t && terms.indexOf(t) < 0) terms.push(t); };
-  addTerm(raw); addTerm(code);
+  // FC2 类改名为 FC2-<数字>，且纯数字搜索优先（FC2 搜索跳登入页，纯数字可达）。
+  const fcDigits = code.match(/^FC2-(\d+)$/);
+  if (fcDigits) { addTerm(fcDigits[1]); addTerm(code); addTerm(raw); } else { addTerm(raw); addTerm(code); }
   const m = code.match(/^(.*?)(\d+)$/);
   if (m && m[2].length < 4) addTerm(m[1] + m[2].padStart(4, '0'));
   const fc = code.match(/^FC2-(\d+)$/);
@@ -453,8 +490,8 @@ function fetchJavDB(code, raw, cb) {
       if (!detailUrl) return tryTerm();
       const posterThumb = extractSearchThumb(text, detailUrl);
       getText(detailUrl, function (status2, text2) {
-        if (pageFailed(status2, text2)) return cb(null, 'failed');
-        const meta = parseDetail(text2, code, detailUrl);
+        let meta = pageFailed(status2, text2) ? null : parseDetail(text2, code, detailUrl);
+        if (!meta) meta = parseSearchCard(text, detailUrl, code); // FC2 详情登入墙时以搜索卡片组装
         if (!meta) return cb(null, 'failed');
         meta.posterThumb = thumbsUrl(meta.cover) || thumbsUrl(posterThumb) || posterThumb;
         cb(meta, 'ok');
@@ -505,7 +542,7 @@ function buildEntity(meta, item) {
     overview: overviewParts.length ? overviewParts.join('；') : (meta.title || meta.code),
     releaseDate: /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate || '') ? meta.releaseDate : '',
     year: year,
-    revision: 17,
+    revision: 18,
     popularity: 0,
     voteAverage: voteAverage,
     voteCount: meta.ratingCount || 0,
@@ -524,13 +561,13 @@ function buildEntity(meta, item) {
     videos: [],
     mediaId: fakeId,
     recommendations: [],
-    metadataSync: { schema: 1, revision: 'javdb-v27-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
+    metadataSync: { schema: 1, revision: 'javdb-v28-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
     detailState: { resources: ['base', 'images', 'videos', 'recommendations', 'credits', 'ratings'], seasons: [], complete: true, updatedAt: new Date(now).toISOString() },
     detailSchema: 6,
     ratings: ratings
   };
   const cast = (meta.actors || []).map(function (name, i) {
-    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v27.jpg', 'w185'] } : null;
+    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v28.jpg', 'w185'] } : null;
     const displayName = meta.actorGenders && meta.actorGenders[name] === '♀' ? '♀' + name : name;
     return { id: String(900000000 + hashNum(name, 90000000)), name: displayName, character: '', image: img, order: i };
   });
@@ -540,9 +577,9 @@ function buildEntity(meta, item) {
   // SenPlayer 只认原生 $tmdb 图片编码，普通 URL 字符串不显示（v1.2 抓包证实）。
   // 封面编码为 /javdb/<番号>.jpg 伪路径，SenPlayer 请求 image.tmdb.org 时
   // 由本插件拦截并重定向到缓存里的 JavDB 封面（见 handleImage）。
-  const imgPath = '/javdb/' + meta.code + '-v27.jpg';
-  const coverPath = meta.cover ? '/javdb/' + meta.code + '-c-v27.jpg' : null;
-  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v27.jpg'; });
+  const imgPath = '/javdb/' + meta.code + '-v28.jpg';
+  const coverPath = meta.cover ? '/javdb/' + meta.code + '-c-v28.jpg' : null;
+  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v28.jpg'; });
   const artworkPaths = (coverPath ? [coverPath] : []).concat(previewPaths);
   const backdropPath = artworkPaths.length ? artworkPaths[0] : null;
   const images = (meta.posterThumb || meta.cover)
