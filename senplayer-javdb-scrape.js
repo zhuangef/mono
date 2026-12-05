@@ -1,4 +1,4 @@
-// senplayer-javdb-scrape.js v1.7 — LOON 脚本（http-request + http-response 共用）
+// senplayer-javdb-scrape.js v1.8 — LOON 脚本（http-request + http-response 共用）
 // 作用：SenPlayer 刮削走 scrape-sz.senmuse.com 的 /api/scrape/v1/match/batch，
 // 服务端按 TMDB 匹配，日本 AV 番号基本刮不出来。本脚本在 LOON MITM 后：
 //   · http-request 阶段：只把本次刮削请求里的番号条目暂存到 $persistentStore
@@ -43,11 +43,16 @@
 // 演员图按演员链接 slug 推导 avatars 头像填入 cast.image；封面仍为
 // poster（竖屏小图）与 backdrop（横屏大图）共用 JavDB 封面；
 // 缓存键升 v4，路径加 -v17 后缀，revision 提升。
+//
+// v1.8：分类组内改 • 隔开；封面只作 poster 竖屏小图（backdrop 置空）；
+// 评分 5 分制；简介删除片商/系列/导演/演员，片商与系列各占一个
+// 标签跟在分类后；女性演员名字前加 ♀；外部链接只保留 JavDB；
+// 缓存键升 v5，路径加 -v18 后缀，revision 提升。
 
 const JAVDB_BASE = 'https://javdb.com';
 const JAVDB_UA = 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1';
 const REQ_KEY = 'senplayer_javdb_req_v2';
-const CACHE_KEY = 'senplayer_javdb_cache_v4';
+const CACHE_KEY = 'senplayer_javdb_cache_v5';
 const CACHE_TTL_MS = 30 * 24 * 3600 * 1000;
 const MAX_FETCH_PER_RUN = 12;
 const FETCH_CONCURRENCY = 2;
@@ -302,6 +307,17 @@ function extractActorImages(html, cover) {
   }
   return images;
 }
+function extractActorGenders(html) {
+  const genders = {};
+  const re = /<a[^>]+href=["'][^"']*\/actors\/[A-Za-z0-9_-]+["'][^>]*>([\s\S]*?)<\/a>([\s\S]{0,120}?)(?=<a[^>]+href=["'][^"']*\/actors\/|<\/span>|<\/div>|$)/gi;
+  let m;
+  while ((m = re.exec(html))) {
+    const name = stripTags(m[1]);
+    const around = m[1] + m[2];
+    if (name && (around.indexOf('♀') >= 0 || /female/i.test(around))) genders[name] = '♀';
+  }
+  return genders;
+}
 function parseDetail(detailHtml, code, detailUrl) {
   let title = pageTitle(detailHtml).replace(/\s*\|\s*JavDB.*$/i, '').trim();
   if (!title) {
@@ -335,6 +351,7 @@ function parseDetail(detailHtml, code, detailUrl) {
     cover: extractCover(detailHtml),
     previews: extractPreviews(detailHtml),
     actorImages: extractActorImages(detailHtml, extractCover(detailHtml)),
+    actorGenders: extractActorGenders(detailHtml),
     actors: getL(['演員', '演员']),
     studio: getV(['片商', '製作商', '制作商', '發行商', '发行商', '發行']) || '',
     director: getV(['導演', '导演']) || '',
@@ -413,14 +430,12 @@ function buildEntity(meta, item) {
   }
   const categories = [];
   (meta.categories || []).forEach(function (name) { if (name && categories.indexOf(name) < 0) categories.push(name); });
-  // SenPlayer 分类标签显示不全：每 3 个分类合并为一个标签，组内用 ⊙ 隔开。
+  // SenPlayer 分类标签显示不全：每 3 个分类合并为一个标签，组内用 • 隔开；
+  // 片商与系列各占一个标签跟在分类标签后。
   const genreGroups = [];
-  for (let i = 0; i < categories.length; i += 3) genreGroups.push(categories.slice(i, i + 3).join('⊙'));
-  const overviewParts = [];
-  if (meta.studio) overviewParts.push('片商：' + meta.studio);
-  if (meta.series) overviewParts.push('系列：' + meta.series);
-  if (meta.director) overviewParts.push('导演：' + meta.director);
-  if (meta.actors && meta.actors.length) overviewParts.push('演员：' + meta.actors.join('、'));
+  for (let i = 0; i < categories.length; i += 3) genreGroups.push(categories.slice(i, i + 3).join('•'));
+  if (meta.studio) genreGroups.push(meta.studio);
+  if (meta.series) genreGroups.push(meta.series);
   const now = Date.now();
   const entityItem = {
     provider: 'tmdb',
@@ -429,10 +444,10 @@ function buildEntity(meta, item) {
     language: language,
     title: meta.title || meta.code,
     originalTitle: meta.title || meta.code,
-    overview: overviewParts.length ? overviewParts.join('\n') : (meta.title || meta.code),
+    overview: '',
     releaseDate: /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate || '') ? meta.releaseDate : '',
     year: year,
-    revision: 7,
+    revision: 8,
     popularity: 0,
     voteAverage: voteAverage,
     voteCount: meta.ratingCount || 0,
@@ -451,14 +466,15 @@ function buildEntity(meta, item) {
     videos: [],
     mediaId: fakeId,
     recommendations: [],
-    metadataSync: { schema: 1, revision: 'javdb-v17-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
+    metadataSync: { schema: 1, revision: 'javdb-v18-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
     detailState: { resources: ['base', 'images', 'videos', 'recommendations', 'credits', 'ratings'], seasons: [], complete: true, updatedAt: new Date(now).toISOString() },
     detailSchema: 6,
     ratings: ratings
   };
   const cast = (meta.actors || []).map(function (name, i) {
-    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v17.jpg', 'w185'] } : null;
-    return { id: String(900000000 + hashNum(name, 90000000)), name: name, character: '', image: img, order: i };
+    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v18.jpg', 'w185'] } : null;
+    const displayName = meta.actorGenders && meta.actorGenders[name] === '♀' ? '♀' + name : name;
+    return { id: String(900000000 + hashNum(name, 90000000)), name: displayName, character: '', image: img, order: i };
   });
   const crew = meta.director
     ? [{ id: String(900000000 + hashNum(meta.director, 90000000)), name: meta.director, job: 'Director', department: 'Directing', image: null }]
@@ -466,14 +482,14 @@ function buildEntity(meta, item) {
   // SenPlayer 只认原生 $tmdb 图片编码，普通 URL 字符串不显示（v1.2 抓包证实）。
   // 封面编码为 /javdb/<番号>.jpg 伪路径，SenPlayer 请求 image.tmdb.org 时
   // 由本插件拦截并重定向到缓存里的 JavDB 封面（见 handleImage）。
-  const imgPath = '/javdb/' + meta.code + '-v17.jpg';
-  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v17.jpg'; });
+  const imgPath = '/javdb/' + meta.code + '-v18.jpg';
+  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v18.jpg'; });
   const images = meta.cover
     ? {
         poster: { $tmdb: [imgPath, 'w780'] },
-        backdrop: { $tmdb: [imgPath, 'w1280'] },
+        backdrop: null,
         posterDetail: { $tmdb: [imgPath, 'w780'] },
-        backdropDetail: { $tmdb: [imgPath, 'w1280'] },
+        backdropDetail: null,
         logo: null, logoDetail: null,
         backdrops: previewPaths.length
           ? previewPaths.map(function (p) { return { detail: { $tmdb: [p, 'w1280'] }, width: 800, height: 538, aspectRatio: 1.487 }; })
