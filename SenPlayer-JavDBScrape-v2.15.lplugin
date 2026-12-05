@@ -1,0 +1,44 @@
+#!name=SenPlayer 番号刮削(JavDB) v2.15 登录墙修复版
+#!desc=用 JavDB 数据替换 TMDB 匹配结果；v2.15 修复批量刮削约 70 部后 /search 返回 302 登录页：默认改走免登录墙镜像站并复用会话 Cookie，302/登录页立即熔断。非番号影片放行。
+#!author=Muse
+#!icon=https://raw.githubusercontent.com/Loon0x00/loon/main/icon.png
+#!homepage=https://nsloon.app
+
+# 安装前必读：
+# 1. 把 senplayer-javdb-scrape-v2.15.js 上传到仓库（或任意可公开访问的 URL），
+#    将下面三处 script-path 换成上传后的实际 Raw 地址；
+# 2. LOON 内导入本插件，并确认已安装信任 LOON CA；
+# 3. 【关键】更新脚本后必须在 LOON 里「更新插件」，LOON 会缓存远程脚本。
+#    确认方式：脚本日志搜 [JavDBScrape]，应出现
+#    "v2.15 loaded | mirror=https://javdb582.com batch=10 cooldown=5min"
+#    看到 v2.14 或没看到，说明还在跑缓存的旧脚本。
+# 4. 番号影片文件名/路径需含番号（如 ABP-984.mp4），识别不到的条目原样放行。
+#
+# v2.15 修复的是「302 登录墙」，与之前两次不同：
+#   抓包 [8581] 18:33:36 javdb.com/search?q=KBI-048&f=all -> 302，↓1.86KB。
+#   这是 JavDB 应用层对「匿名会话累计搜索配额」的软限制（约 70 部即耗尽），
+#   与 Cloudflare 的 403（IP 时间窗口封禁）是两套机制：
+#   分批 + 冷却躲不开会话配额，所以 v2.14 到 70 部仍然报错。
+#   v2.14 的 isRateLimited 不认 302，把登录页当普通搜索失败继续换词撞墙。
+# 修复（均已实测验证）：
+#   · 默认抓取站改 javdb582.com：实测 /search 连续 200 并下发
+#     _jdb_session 会话 Cookie；带该 Cookie 连续 3 次搜索 + 详情页均 200；
+#     详情页 97KB / 12 个 panel-block / 含「番號」，现有解析完全兼容，
+#     真实页面端到端解析出演员/片商/导演/日期/时长/7 分类/10 预览图/评分。
+#   · 会话 Cookie 持久化：从 Set-Cookie 提取并跨批次回带，避免每批都是
+#     新匿名会话反复累计配额；熔断时清除失效会话。
+#   · 302/301/307/308 明确识别为登录墙 -> 立即熔断并刷新会话，不再换词猛发。
+#   · 兜底：LOON 若自动跟随 302 返回登录页 200，也能靠页面内容（标题含
+#     登入 / 密碼输入框 / 「請先登入」等）识别并熔断。
+#   · 保留 v2.14 的单批上限 10、节流、30 天缓存断点续刮、浏览器请求头。
+#
+# 说明：若镜像站某天失效，脚本会自动回落到主站 javdb.com（仍受登录墙
+# 限制）。届时可在脚本里把 JAVDB_MIRROR 换成可用镜像域名。
+
+[Script]
+http-request ^https://scrape-sz\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/senplayer-javdb-scrape-v2.15.js, requires-body=true, timeout=5, tag=JavDBScrape-Req
+http-response ^https://scrape-sz\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/senplayer-javdb-scrape-v2.15.js, requires-body=true, timeout=120, tag=JavDBScrape-Resp
+http-request ^https://image\.tmdb\.org/t/p/[^/]+/javdb/ script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/senplayer-javdb-scrape-v2.15.js, timeout=5, tag=JavDBScrape-Img
+
+[MITM]
+hostname = scrape-sz.senmuse.com, image.tmdb.org
