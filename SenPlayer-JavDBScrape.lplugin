@@ -21,7 +21,7 @@
 
 [Script]
 http-request ^https://scrape-sz\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/senplayer-javdb-scrape.js, requires-body=true, timeout=5, tag=JavDBScrape-Req
-http-response ^https://scrape-sz\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/senplayer-javdb-scrape.js, requires-body=true, timeout=120, tag=JavDBScrape-Resp
+http-response ^https://scrape-sz\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/senplayer-javdb-scrape.js, requires-body=true, timeout=600, tag=JavDBScrape-Resp
 http-request ^https://image\.tmdb\.org/t/p/[^/]+/javdb/ script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/senplayer-javdb-scrape.js, timeout=5, tag=JavDBScrape-Img
 
 [MITM]
