@@ -1,4 +1,4 @@
-// senplayer-javdb-scrape.js v2.9 — LOON 脚本（http-request + http-response 共用）
+// senplayer-javdb-scrape.js v2.10 — LOON 脚本（http-request + http-response 共用）
 // 作用：SenPlayer 刮削走 scrape-sz.senmuse.com 的 /api/scrape/v1/match/batch，
 // 服务端按 TMDB 匹配，日本 AV 番号基本刮不出来。本脚本在 LOON MITM 后：
 //   · http-request 阶段：只把本次刮削请求里的番号条目暂存到 $persistentStore
@@ -95,6 +95,9 @@
 // v2.9（Safari 核对）：镜像站 javdb582.com 的 FC2 搜索不跳登入
 // 页；FC2 改走镜像站搜索/详情（主站作后备），外部链接仍写
 // javdb.com；搜索失败改试下一搜索词；路径加 -v29 后缀，
+// revision 提升。
+//
+// v2.10：FC2 的标题与简介前面加番号；路径加 -v210 后缀，
 // revision 提升。
 
 const JAVDB_BASE = 'https://javdb.com';
@@ -547,17 +550,23 @@ function buildEntity(meta, item) {
   if (meta.director) overviewParts.push('导演：' + meta.director);
   if (meta.actors && meta.actors.length) overviewParts.push('演员：' + meta.actors.join('、'));
   const now = Date.now();
+  // FC2 的标题与简介前面加番号（已带番号则不重复）。
+  const isFC2 = /^FC2-\d+$/.test(meta.code);
+  let displayTitle = meta.title || meta.code;
+  if (isFC2 && displayTitle.indexOf(meta.code) !== 0) displayTitle = meta.code + ' ' + displayTitle;
+  let displayOverview = overviewParts.length ? overviewParts.join('；') : displayTitle;
+  if (isFC2 && overviewParts.length) displayOverview = meta.code + '；' + displayOverview;
   const entityItem = {
     provider: 'tmdb',
     providerId: String(fakeId),
     type: 'movie',
     language: language,
-    title: meta.title || meta.code,
-    originalTitle: meta.title || meta.code,
-    overview: overviewParts.length ? overviewParts.join('；') : (meta.title || meta.code),
+    title: displayTitle,
+    originalTitle: displayTitle,
+    overview: displayOverview,
     releaseDate: /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate || '') ? meta.releaseDate : '',
     year: year,
-    revision: 19,
+    revision: 20,
     popularity: 0,
     voteAverage: voteAverage,
     voteCount: meta.ratingCount || 0,
@@ -576,13 +585,13 @@ function buildEntity(meta, item) {
     videos: [],
     mediaId: fakeId,
     recommendations: [],
-    metadataSync: { schema: 1, revision: 'javdb-v29-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
+    metadataSync: { schema: 1, revision: 'javdb-v210-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
     detailState: { resources: ['base', 'images', 'videos', 'recommendations', 'credits', 'ratings'], seasons: [], complete: true, updatedAt: new Date(now).toISOString() },
     detailSchema: 6,
     ratings: ratings
   };
   const cast = (meta.actors || []).map(function (name, i) {
-    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v29.jpg', 'w185'] } : null;
+    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v210.jpg', 'w185'] } : null;
     const displayName = meta.actorGenders && meta.actorGenders[name] === '♀' ? '♀' + name : name;
     return { id: String(900000000 + hashNum(name, 90000000)), name: displayName, character: '', image: img, order: i };
   });
@@ -592,9 +601,9 @@ function buildEntity(meta, item) {
   // SenPlayer 只认原生 $tmdb 图片编码，普通 URL 字符串不显示（v1.2 抓包证实）。
   // 封面编码为 /javdb/<番号>.jpg 伪路径，SenPlayer 请求 image.tmdb.org 时
   // 由本插件拦截并重定向到缓存里的 JavDB 封面（见 handleImage）。
-  const imgPath = '/javdb/' + meta.code + '-v29.jpg';
-  const coverPath = meta.cover ? '/javdb/' + meta.code + '-c-v29.jpg' : null;
-  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v29.jpg'; });
+  const imgPath = '/javdb/' + meta.code + '-v210.jpg';
+  const coverPath = meta.cover ? '/javdb/' + meta.code + '-c-v210.jpg' : null;
+  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v210.jpg'; });
   const artworkPaths = (coverPath ? [coverPath] : []).concat(previewPaths);
   const backdropPath = artworkPaths.length ? artworkPaths[0] : null;
   const images = (meta.posterThumb || meta.cover)
