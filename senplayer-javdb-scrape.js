@@ -1,4 +1,4 @@
-// senplayer-javdb-scrape.js v2.11 — LOON 脚本（http-request + http-response 共用）
+// senplayer-javdb-scrape.js v2.12 — LOON 脚本（http-request + http-response 共用）
 // 作用：SenPlayer 刮削走 scrape-sz.senmuse.com 的 /api/scrape/v1/match/batch，
 // 服务端按 TMDB 匹配，日本 AV 番号基本刮不出来。本脚本在 LOON MITM 后：
 //   · http-request 阶段：只把本次刮削请求里的番号条目暂存到 $persistentStore
@@ -103,6 +103,10 @@
 // v2.11：去掉单批新查上限（原 12，整文件夹刮削只成功约 10 部），
 // 并发升 4，加看门狗超时以已取结果先行替换，缓存分批落盘；
 // 路径加 -v211 后缀，revision 提升。
+//
+// v2.12：响应脚本超时升 120 秒（.lplugin timeout=120），看门狗
+// 改 110 秒；暂存条目每批清理防整文件夹刮削时无限累积；
+// 路径加 -v212 后缀，revision 提升。
 
 const JAVDB_BASE = 'https://javdb.com';
 const JAVDB_UA = 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1';
@@ -110,7 +114,7 @@ const REQ_KEY = 'senplayer_javdb_req_v2';
 const CACHE_KEY = 'senplayer_javdb_cache_v8';
 const CACHE_TTL_MS = 30 * 24 * 3600 * 1000;
 const FETCH_CONCURRENCY = 4;
-const WATCHDOG_MS = 55000;
+const WATCHDOG_MS = 110000;
 
 function log() {
   console.log('[JavDBScrape] ' + Array.prototype.slice.call(arguments).join(' '));
@@ -570,7 +574,7 @@ function buildEntity(meta, item) {
     overview: displayOverview,
     releaseDate: /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate || '') ? meta.releaseDate : '',
     year: year,
-    revision: 21,
+    revision: 22,
     popularity: 0,
     voteAverage: voteAverage,
     voteCount: meta.ratingCount || 0,
@@ -589,13 +593,13 @@ function buildEntity(meta, item) {
     videos: [],
     mediaId: fakeId,
     recommendations: [],
-    metadataSync: { schema: 1, revision: 'javdb-v211-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
+    metadataSync: { schema: 1, revision: 'javdb-v212-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
     detailState: { resources: ['base', 'images', 'videos', 'recommendations', 'credits', 'ratings'], seasons: [], complete: true, updatedAt: new Date(now).toISOString() },
     detailSchema: 6,
     ratings: ratings
   };
   const cast = (meta.actors || []).map(function (name, i) {
-    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v211.jpg', 'w185'] } : null;
+    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v212.jpg', 'w185'] } : null;
     const displayName = meta.actorGenders && meta.actorGenders[name] === '♀' ? '♀' + name : name;
     return { id: String(900000000 + hashNum(name, 90000000)), name: displayName, character: '', image: img, order: i };
   });
@@ -605,9 +609,9 @@ function buildEntity(meta, item) {
   // SenPlayer 只认原生 $tmdb 图片编码，普通 URL 字符串不显示（v1.2 抓包证实）。
   // 封面编码为 /javdb/<番号>.jpg 伪路径，SenPlayer 请求 image.tmdb.org 时
   // 由本插件拦截并重定向到缓存里的 JavDB 封面（见 handleImage）。
-  const imgPath = '/javdb/' + meta.code + '-v211.jpg';
-  const coverPath = meta.cover ? '/javdb/' + meta.code + '-c-v211.jpg' : null;
-  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v211.jpg'; });
+  const imgPath = '/javdb/' + meta.code + '-v212.jpg';
+  const coverPath = meta.cover ? '/javdb/' + meta.code + '-c-v212.jpg' : null;
+  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v212.jpg'; });
   const artworkPaths = (coverPath ? [coverPath] : []).concat(previewPaths);
   const backdropPath = artworkPaths.length ? artworkPaths[0] : null;
   const images = (meta.posterThumb || meta.cover)
@@ -750,9 +754,11 @@ function handleResponse() {
       }
       replaced++;
     });
-    if (stashById) {
-      codeItems.forEach(function (ci) { delete stashById[ci.id]; });
-      storeWrite(REQ_KEY, { ts: Date.now(), byId: stashById });
+    // 每批清理已处理暂存条目，整文件夹刮削时不无限累积。
+    const stashNow = storeRead(REQ_KEY);
+    if (stashNow && stashNow.byId) {
+      codeItems.forEach(function (ci) { delete stashNow.byId[ci.id]; });
+      storeWrite(REQ_KEY, { ts: Date.now(), byId: stashNow.byId });
     }
     if (!replaced) { log('no javdb replacement'); return $done({}); }
     data.entitiesCount = Object.keys(data.entities).length;
