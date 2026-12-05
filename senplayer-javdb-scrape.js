@@ -1,4 +1,4 @@
-// senplayer-javdb-scrape.js v2.4 — LOON 脚本（http-request + http-response 共用）
+// senplayer-javdb-scrape.js v2.5 — LOON 脚本（http-request + http-response 共用）
 // 作用：SenPlayer 刮削走 scrape-sz.senmuse.com 的 /api/scrape/v1/match/batch，
 // 服务端按 TMDB 匹配，日本 AV 番号基本刮不出来。本脚本在 LOON MITM 后：
 //   · http-request 阶段：只把本次刮削请求里的番号条目暂存到 $persistentStore
@@ -73,11 +73,16 @@
 //
 // v2.4：JavDB 评分改 10 分制（5 分制分数×2，4.52 显示 9.0）；
 // 路径加 -v24 后缀，revision 提升。
+//
+// v2.5（Safari 核对）：搜索卡片与详情封面同为 covers 横图文件
+// （840×566），竖屏小图是同 slug 的 thumbs 文件（166×236）；
+// poster 改用 thumbs 竖图（取图失败回退 covers）；缓存键升 v8，
+// 路径加 -v25 后缀，revision 提升。
 
 const JAVDB_BASE = 'https://javdb.com';
 const JAVDB_UA = 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1';
 const REQ_KEY = 'senplayer_javdb_req_v2';
-const CACHE_KEY = 'senplayer_javdb_cache_v7';
+const CACHE_KEY = 'senplayer_javdb_cache_v8';
 const CACHE_TTL_MS = 30 * 24 * 3600 * 1000;
 const MAX_FETCH_PER_RUN = 12;
 const FETCH_CONCURRENCY = 2;
@@ -419,6 +424,9 @@ function extractSearchThumb(searchHtml, detailUrl) {
   const last = imgs[imgs.length - 1].match(/src=["']([^"']+)["']/i);
   return last ? absolutizeUrl(last[1]) : null;
 }
+function thumbsUrl(url) {
+  return url && url.indexOf('/covers/') >= 0 ? url.replace('/covers/', '/thumbs/') : null;
+}
 function fetchJavDB(code, raw, cb) {
   const terms = [];
   const addTerm = function (t) { if (t && terms.indexOf(t) < 0) terms.push(t); };
@@ -440,7 +448,7 @@ function fetchJavDB(code, raw, cb) {
         if (pageFailed(status2, text2)) return cb(null, 'failed');
         const meta = parseDetail(text2, code, detailUrl);
         if (!meta) return cb(null, 'failed');
-        if (posterThumb) meta.posterThumb = posterThumb;
+        meta.posterThumb = thumbsUrl(meta.cover) || thumbsUrl(posterThumb) || posterThumb;
         cb(meta, 'ok');
       });
     });
@@ -489,7 +497,7 @@ function buildEntity(meta, item) {
     overview: overviewParts.length ? overviewParts.join('；') : (meta.title || meta.code),
     releaseDate: /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate || '') ? meta.releaseDate : '',
     year: year,
-    revision: 14,
+    revision: 15,
     popularity: 0,
     voteAverage: voteAverage,
     voteCount: meta.ratingCount || 0,
@@ -508,13 +516,13 @@ function buildEntity(meta, item) {
     videos: [],
     mediaId: fakeId,
     recommendations: [],
-    metadataSync: { schema: 1, revision: 'javdb-v24-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
+    metadataSync: { schema: 1, revision: 'javdb-v25-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
     detailState: { resources: ['base', 'images', 'videos', 'recommendations', 'credits', 'ratings'], seasons: [], complete: true, updatedAt: new Date(now).toISOString() },
     detailSchema: 6,
     ratings: ratings
   };
   const cast = (meta.actors || []).map(function (name, i) {
-    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v24.jpg', 'w185'] } : null;
+    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v25.jpg', 'w185'] } : null;
     const displayName = meta.actorGenders && meta.actorGenders[name] === '♀' ? '♀' + name : name;
     return { id: String(900000000 + hashNum(name, 90000000)), name: displayName, character: '', image: img, order: i };
   });
@@ -524,8 +532,8 @@ function buildEntity(meta, item) {
   // SenPlayer 只认原生 $tmdb 图片编码，普通 URL 字符串不显示（v1.2 抓包证实）。
   // 封面编码为 /javdb/<番号>.jpg 伪路径，SenPlayer 请求 image.tmdb.org 时
   // 由本插件拦截并重定向到缓存里的 JavDB 封面（见 handleImage）。
-  const imgPath = '/javdb/' + meta.code + '-v24.jpg';
-  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v24.jpg'; });
+  const imgPath = '/javdb/' + meta.code + '-v25.jpg';
+  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v25.jpg'; });
   const backdropPath = previewPaths.length ? previewPaths[0] : null;
   const images = (meta.posterThumb || meta.cover)
     ? {
@@ -560,15 +568,20 @@ function handleImage() {
     // 脚本直接取图并以 200 图片响应返回：302 跳转 SenPlayer 不显示，
     // URL 重写又只改路径不改 authority（TMDB 返回 404），故回图。
     const cover = target;
+    const fallback = hit && hit.meta && hit.meta.cover && hit.meta.cover !== cover ? hit.meta.cover : null;
     log('image serve ' + code);
-    $httpClient.get({ url: cover, 'binary-mode': true }, function (err, resp, data) {
-      if (!err && resp && resp.status === 200 && data && data.length) {
-        log('image bytes ' + code + ' ' + data.length);
-        return $done({ response: { status: 200, headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store' }, body: data } });
-      }
-      log('image fetch failed ' + code);
-      $done({ response: { status: 302, headers: { Location: cover }, body: '' } });
-    });
+    const serve = function (u) {
+      $httpClient.get({ url: u, 'binary-mode': true }, function (err, resp, data) {
+        if (!err && resp && resp.status === 200 && data && data.length) {
+          log('image bytes ' + code + ' ' + data.length);
+          return $done({ response: { status: 200, headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store' }, body: data } });
+        }
+        if (fallback && u !== fallback) return serve(fallback);
+        log('image fetch failed ' + code);
+        $done({ response: { status: 302, headers: { Location: u }, body: '' } });
+      });
+    };
+    serve(cover);
     return;
   }
   log('image no cover ' + code);
