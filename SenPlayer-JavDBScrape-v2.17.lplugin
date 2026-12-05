@@ -1,10 +1,22 @@
-#!name=SenPlayer 番号刮削(JavDB) v2.19.2 节点通配修复版
-#!desc=用 JavDB 数据替换 TMDB 匹配结果；v2.19.2 通配所有 scrape-*.senmuse.com 刮削节点、半速刮削、账号停用自动降级为无 Cookie 模式、Cookie 自动捕获带手动开关（默认关闭）、分类标签合并为单组。非番号影片放行。
+#!name=SenPlayer 番号刮削 v3.0.0 (MetaTube源)
+#!desc=用 MetaTube Server 的 JSON API 数据替换 TMDB 匹配结果（不再抓 JavDB 网页）；沿用服务端源优先级（FANZA 等官方源优先，不含 JavDB）；半速刮削、缓存续刮。非番号影片放行。
 #!author=Muse
 #!icon=https://raw.githubusercontent.com/Loon0x00/loon/main/icon.png
 #!homepage=https://nsloon.app
 
 # ==================== 安装前必读 ====================
+#
+# ==================== v3.0.0 换源说明 ====================
+# ★ 刮削源已从 JavDB 换成 MetaTube Server JSON API：
+#   后端 https://metatube-server.hf.space（公开免费，无 Token；脚本顶部 MT_SERVER 可改）。
+#   MetaTube 由 Go 后端去 30 个源站爬取+缓存，插件只调 API；本脚本即插件角色。
+#   优先级沿用服务端默认（FANZA 等官方源在前；该后端不含 JavDB），
+#   故不再有 JavDB 登录 Cookie / 限流 / 封号降级问题。
+# ★ 部署：仍只覆盖 senplayer-javdb-scrape-v2.17.js 同名文件，本文件规则段从
+#   v2.17 起从未改动，不需要重新导入插件、不用换 URL；LOON「更新插件」即可。
+#   验证日志：[JavDBScrape] v3.0.0 loaded ... 与 metatube hit <番号> -> <源>/<id>。
+# ★ 换源后 revision 升 30、图片后缀 -v301，SenPlayer 会重新拉一次封面/元数据。
+#   详细配置与自建后端方法见 v3.0-使用说明.md。
 # 0. ★★★ v2.19.2 刮削节点通配修复（最重要，必看）：★★★
 #    SenPlayer 把 /api/scrape/v1/match/batch 的节点从
 #    scrape-sz.senmuse.com 换成了 scrape-hk.senmuse.com，而旧规则写死
