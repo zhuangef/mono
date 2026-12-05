@@ -1,4 +1,4 @@
-// senplayer-javdb-scrape.js v2.0 — LOON 脚本（http-request + http-response 共用）
+// senplayer-javdb-scrape.js v2.1 — LOON 脚本（http-request + http-response 共用）
 // 作用：SenPlayer 刮削走 scrape-sz.senmuse.com 的 /api/scrape/v1/match/batch，
 // 服务端按 TMDB 匹配，日本 AV 番号基本刮不出来。本脚本在 LOON MITM 后：
 //   · http-request 阶段：只把本次刮削请求里的番号条目暂存到 $persistentStore
@@ -59,6 +59,10 @@
 // 为 4.5；片商/系列零值评分字段不显示，改回分类标签；详情背景
 // 改用第一张预览图（封面小图只作 poster）；缓存键升 v7，路径加
 // -v20 后缀，revision 提升。
+//
+// v2.1：简介恢复番号标题（原标题保持置空防重复）；片商标签前加
+// 🎬、系列标签前加 🎞，两者移到分类标签最前面；路径加 -v21
+// 后缀，revision 提升。
 
 const JAVDB_BASE = 'https://javdb.com';
 const JAVDB_UA = 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1';
@@ -458,12 +462,12 @@ function buildEntity(meta, item) {
   }
   const categories = [];
   (meta.categories || []).forEach(function (name) { if (name && categories.indexOf(name) < 0) categories.push(name); });
-  // SenPlayer 分类标签显示不全：每 3 个分类合并为一个标签，组内用 • 隔开；
-  // 片商与系列各占一个标签跟在分类标签后（零值评分字段 SenPlayer 不显示）。
+  // 片商（🎬）与系列（🎞）各占一个标签，放在分类标签最前面；
+  // 分类每 3 个合并为一个标签，组内用 • 隔开。
   const genreGroups = [];
+  if (meta.studio) genreGroups.push('🎬' + meta.studio);
+  if (meta.series) genreGroups.push('🎞' + meta.series);
   for (let i = 0; i < categories.length; i += 3) genreGroups.push(categories.slice(i, i + 3).join('•'));
-  if (meta.studio) genreGroups.push(meta.studio);
-  if (meta.series) genreGroups.push(meta.series);
   const now = Date.now();
   const entityItem = {
     provider: 'tmdb',
@@ -472,10 +476,10 @@ function buildEntity(meta, item) {
     language: language,
     title: meta.title || meta.code,
     originalTitle: '',
-    overview: '',
+    overview: meta.title || meta.code,
     releaseDate: /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate || '') ? meta.releaseDate : '',
     year: year,
-    revision: 10,
+    revision: 11,
     popularity: 0,
     voteAverage: voteAverage,
     voteCount: meta.ratingCount || 0,
@@ -494,13 +498,13 @@ function buildEntity(meta, item) {
     videos: [],
     mediaId: fakeId,
     recommendations: [],
-    metadataSync: { schema: 1, revision: 'javdb-v20-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
+    metadataSync: { schema: 1, revision: 'javdb-v21-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
     detailState: { resources: ['base', 'images', 'videos', 'recommendations', 'credits', 'ratings'], seasons: [], complete: true, updatedAt: new Date(now).toISOString() },
     detailSchema: 6,
     ratings: ratings
   };
   const cast = (meta.actors || []).map(function (name, i) {
-    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v20.jpg', 'w185'] } : null;
+    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v21.jpg', 'w185'] } : null;
     const displayName = meta.actorGenders && meta.actorGenders[name] === '♀' ? '♀' + name : name;
     return { id: String(900000000 + hashNum(name, 90000000)), name: displayName, character: '', image: img, order: i };
   });
@@ -510,8 +514,8 @@ function buildEntity(meta, item) {
   // SenPlayer 只认原生 $tmdb 图片编码，普通 URL 字符串不显示（v1.2 抓包证实）。
   // 封面编码为 /javdb/<番号>.jpg 伪路径，SenPlayer 请求 image.tmdb.org 时
   // 由本插件拦截并重定向到缓存里的 JavDB 封面（见 handleImage）。
-  const imgPath = '/javdb/' + meta.code + '-v20.jpg';
-  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v20.jpg'; });
+  const imgPath = '/javdb/' + meta.code + '-v21.jpg';
+  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v21.jpg'; });
   const backdropPath = previewPaths.length ? previewPaths[0] : null;
   const images = (meta.posterThumb || meta.cover)
     ? {
