@@ -1,4 +1,8 @@
-// senplayer-javdb-scrape.js v2.19 — LOON 脚本（http-request + http-response 共用）
+// senplayer-javdb-scrape.js v2.19.1 — LOON 脚本（http-request + http-response 共用）
+// v2.19.1：修复控制页入口。iOS 的 .local 是 Bonjour 保留域名，Safari 会绕过代理
+// 直连不存在的主机并报「服务器已停止响应」。所有 status/set/clear 入口已改为
+// https://javdb582.com/javdb-cookie/... （真实域名 + 已有 MITM/规则覆盖），
+// lplugin 规则段一字未改；旧 .local 入口仍兼容。revision 保持 28 不重拉封面。
 //
 // ★★★ v2.19（账号风控自适应）：
 //   1) 半速刮削：相邻请求间隔翻倍（700+400ms → 1400+800ms），整体抓取速率
@@ -8,11 +12,11 @@
 //      Header）也判为账号级风控。命中后写本机降级标记，本次及后续所有 batch
 //      一律【不回带登录 Cookie】，改以匿名模式半速续刮；按页面标注的恢复时间
 //      到期自动切回登录态（解析不到则默认 24h），也可用
-//      https://javdb-cookie.local/status?restore=1 手动提前恢复。
+//      https://javdb582.com/javdb-cookie/status?restore=1 手动提前恢复。
 //      已保存的 Cookie 绝不删除，只是运行时不使用。
 //   3) Cookie 自动捕获加手动开关：默认【关闭】，浏览 JavDB 网页时完全旁路
 //      （不读请求头、不写盘、不通知）。需要捕获时打开
-//      https://javdb-cookie.local/status?capture=on，捕获成功（弹通知）后用
+//      https://javdb582.com/javdb-cookie/status?capture=on，捕获成功（弹通知）后用
 //      ?capture=off 关回去。开关持久化；lplugin 规则无需任何改动。
 //   4) 分类标签不再每 3 个分组，全部用「•」串成一整组；实体 revision 升 28，
 //      图片路径仍用 -v217 后缀，避免整个媒体库重新拉取封面。
@@ -38,9 +42,9 @@
 //   ★ 防降级：自动捕获不会用匿名 session 覆盖已确认的登录 Cookie；
 //     用户重新登录（Cookie 变化）后会自动升级覆盖。
 //
-//   查看状态：Safari 打开 https://javdb-cookie.local/status （脱敏显示）
-//   清除重登：https://javdb-cookie.local/clear
-//   手动兜底：https://javdb-cookie.local/set?c=<URL编码的完整Cookie>
+//   查看状态：Safari 打开 https://javdb582.com/javdb-cookie/status （脱敏显示）
+//   清除重登：https://javdb582.com/javdb-cookie/clear
+//   手动兜底：https://javdb582.com/javdb-cookie/set?c=<URL编码的完整Cookie>
 //            或填下方「用户配置区」的 LOGIN_COOKIE（优先级最高）。
 //   详见配套《v2.18-通知说明.md》。未捕获且未配置则退回匿名模式（约 70~80 部
 //   仍会撞配额）；插件日志会明确提示去登录一次 JavDB。
@@ -228,13 +232,14 @@
 // ==================== 用户配置区（可选，一般留空即可） ====================
 // ★ v2.17 默认全自动：先在 Safari 登录 JavDB 并打开任一页面，插件会自动
 //   捕获并保存登录态 Cookie（含来源域名），无需在此填任何东西。
-//   打开 https://javdb-cookie.local/status 可查看自动捕获是否成功。
+//   打开 https://javdb582.com/javdb-cookie/status 可查看自动捕获是否成功。
 //
 // 仅当不方便在网页登录时，才用下面两项手动兜底：
 //   LOGIN_COOKIE：完整 Cookie 串（形如 "_jdb_session=xxxx; ..."）。
 //     优先级最高，且不会被自动捕获覆盖。公开仓库里填真实 Cookie 会泄露凭证，
-//     若要用请先私有化仓库；更推荐用 https://javdb-cookie.local/set?c=... 注入。
+//     若要用请先私有化仓库；更推荐用 https://javdb582.com/javdb-cookie/set?c=... 注入。
 const LOGIN_COOKIE = '';
+const NEW_BASE = 'https://javdb582.com/javdb-cookie';   // v2.19.1: 控制页入口（真实域名，iOS Safari 可打开）
 //   LOGIN_HOST：仅当「还没有任何自动捕获的 Cookie」时的默认抓取域名。
 //     一旦捕获到设备 Cookie，脚本自动用捕获时的 host，忽略本项。
 const LOGIN_HOST = 'https://javdb582.com';
@@ -246,7 +251,7 @@ const MIN_GAP_MS = 1400;
 const GAP_JITTER_MS = 800;
 // ★ v2.19 自动捕获开关：默认【关闭】。改成 true 可让脚本默认就捕获
 // （不建议，等于长期拦截所有 JavDB 网页请求）；运行时用
-// https://javdb-cookie.local/status?capture=on|off 切换，状态持久化。
+// https://javdb582.com/javdb-cookie/status?capture=on|off 切换，状态持久化。
 const AUTO_CAPTURE_ENABLED_BY_DEFAULT = false;
 // 账号停用降级：页面里解析不到恢复时间时，降级持续多久（默认 24 小时）
 const DEGRADE_FALLBACK_MS = 24 * 3600 * 1000;
@@ -329,7 +334,7 @@ try {
     _degradeUntil = _dg.until;
     _sessionCookie = '';
     log('DEGRADED (no-cookie) until ' + new Date(_dg.until).toISOString() +
-        ' -> 匿名模式半速运行；到期自动恢复登录态，或访问 javdb-cookie.local/status?restore=1 提前恢复');
+        ' -> 匿名模式半速运行；到期自动恢复登录态，或访问 https://javdb582.com/javdb-cookie/status?restore=1 提前恢复');
   }
 } catch (e) {}
 
@@ -694,7 +699,7 @@ function markAccountSuspended(text, status) {
     postLoonNotification('⚠️ JavDB 账号被临时停用', '已自动降级为无 Cookie 模式',
       '系统判定浏览速度异常。脚本已停止回带登录 Cookie，改以匿名模式半速刮削；' +
       new Date(_degradeUntil).toISOString() + ' 后自动切回登录态。' +
-      '已保存的 Cookie 未删除。可打开 javdb-cookie.local/status?restore=1 手动提前恢复。', true);
+      '已保存的 Cookie 未删除。可打开 https://javdb582.com/javdb-cookie/status?restore=1 手动提前恢复。', true);
   }
 }
 
@@ -1342,8 +1347,8 @@ function notifyCookieCaptured(rec, mode) {
       : '⚠️ JavDB 会话' + modeText + '（未确认登录）';
     const subtitle = host + ' · ' + (rec.fields ? rec.fields + ' 个字段' : 'Cookie 已保存');
     const content = verified
-      ? '已捕获登录 Cookie 并保存到本机，SenPlayer 刮削时自动回带，不再受匿名配额(302 登录墙)限制，可一次刮完整个文件夹。通知不含凭证；查看状态：javdb-cookie.local/status'
-      : '已捕获会话 Cookie，但未检测到登录标志（可能没勾「記住我」）。若刮削仍撞登录墙，请在网页退出后重新登录并勾选「記住我」，再刷新任一页面。查看状态：javdb-cookie.local/status';
+      ? '已捕获登录 Cookie 并保存到本机，SenPlayer 刮削时自动回带，不再受匿名配额(302 登录墙)限制，可一次刮完整个文件夹。通知不含凭证；查看状态：https://javdb582.com/javdb-cookie/status'
+      : '已捕获会话 Cookie，但未检测到登录标志（可能没勾「記住我」）。若刮削仍撞登录墙，请在网页退出后重新登录并勾选「記住我」，再刷新任一页面。查看状态：https://javdb582.com/javdb-cookie/status';
     const sent = postLoonNotification(title, subtitle, content);
     storeWrite(NOTIFY_KEY, { fp: fp, ts: now, host: host, verified: verified, mode: mode });
     log('notify ' + (sent ? 'sent' : 'skipped') + ' | mode=' + mode + ' | verified=' + verified +
@@ -1456,11 +1461,11 @@ function handleCookieStatus() {
     statusRow('上次通知', notifyTs + (nRec && nRec.mode ? '（' + nRec.mode + '）' : '')) +
     '</tbody></table>' +
     '<h3>操作</h3><p style="margin-top:8px">' +
-    '<a href="https://javdb-cookie.local/status?capture=on">🟢 开启捕获开关</a>　·　' +
-    '<a href="https://javdb-cookie.local/status?capture=off">🔴 关闭捕获开关</a>　·　' +
-    '<a href="https://javdb-cookie.local/status?restore=1">♻️ 恢复登录态模式</a>　·　' +
-    '<a href="https://javdb-cookie.local/status?notifytest=1">🔔 测试通知</a>　·　' +
-    '<a href="https://javdb-cookie.local/status">刷新状态</a></p>' +
+    '<a href="https://javdb582.com/javdb-cookie/status?capture=on">🟢 开启捕获开关</a>　·　' +
+    '<a href="https://javdb582.com/javdb-cookie/status?capture=off">🔴 关闭捕获开关</a>　·　' +
+    '<a href="https://javdb582.com/javdb-cookie/status?restore=1">♻️ 恢复登录态模式</a>　·　' +
+    '<a href="https://javdb582.com/javdb-cookie/status?notifytest=1">🔔 测试通知</a>　·　' +
+    '<a href="https://javdb582.com/javdb-cookie/status">刷新状态</a></p>' +
     '<h3>捕获 Cookie 的步骤（开关默认关闭）</h3><ol>' +
     '<li>点上面「🟢 开启捕获开关」。</li>' +
     '<li>在 <b>Safari 登录 JavDB</b>（主站或你常用的镜像站），建议勾选「記住我 / Remember me」；登录后随便打开一个 JavDB 页面或刷新一次。</li>' +
@@ -1468,9 +1473,10 @@ function handleCookieStatus() {
     '<li>点「🔴 关闭捕获开关」把开关关回去（已保存的 Cookie 不受影响，刮削照常回带）。</li>' +
     '<li>回到 SenPlayer 刮削即可。</li></ol>' +
     '<p>若 <b>登录确认 = unknown</b> 且刮削仍撞登录墙：请在 JavDB 退出后重新登录并勾选「記住我」，再刷新任一页面。</p>' +
-    '<p>若 Cookie 过期或换了账号：<a href="https://javdb-cookie.local/clear">清除已保存的 Cookie</a>，再按上面步骤开启开关、重新登录网页捕获。</p>' +
+    '<p>若 Cookie 过期或换了账号：<a href="https://javdb582.com/javdb-cookie/clear">清除已保存的 Cookie</a>，再按上面步骤开启开关、重新登录网页捕获。</p>' +
     '<p>若账号被临时停用：脚本会自动降级为无 Cookie 模式，到期后自动恢复；也可点「♻️ 恢复登录态模式」提前恢复。</p>' +
     '<p style="color:#888;font-size:13px">凭证只存在本机 LOON 持久化存储，不会写入 GitHub 仓库；本页不显示完整 Cookie。</p>' +
+    '<p style="color:#888;font-size:13px">入口为真实 JavDB 域名下的专用路径，LOON 在请求阶段直接返回本页，不会真正访问网站、不消耗刮削配额。若 javdb582.com 打不开，把链接里的域名换成 javdb.com 即可。</p>' +
     '</body></html>';
   return $done({ response: { status: 200,
     headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }, body: body } });
@@ -1488,11 +1494,11 @@ function handleClearCookie() {
     body: '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"></head>' +
       '<body style="font:16px -apple-system;padding:24px"><h2>已清除已保存的 JavDB Cookie</h2>' +
       '<p>请在 Safari 重新登录 JavDB（建议勾选「記住我」），然后打开任一 JavDB 页面，插件会自动重新捕获。</p>' +
-      '<p><a href="https://javdb-cookie.local/status">查看状态</a></p></body></html>' } });
+      '<p><a href="https://javdb582.com/javdb-cookie/status">查看状态</a></p></body></html>' } });
 }
 
 // v2.17 手动兜底注入入口（自动捕获不成功时使用，凭证只存本机）：
-//   Safari 打开 https://javdb-cookie.local/set?c=<URL编码的完整Cookie>&h=<登录域名，可选>
+//   Safari 打开 https://javdb582.com/javdb-cookie/set?c=<URL编码的完整Cookie>&h=<登录域名，可选>
 function handleSetCookie() {
   const u = String(($request && $request.url) || '');
   const m = u.match(/[?&]c=([^&]+)/);
@@ -1523,36 +1529,44 @@ function handleSetCookie() {
       '<body style="font:16px -apple-system;padding:24px"><h2>JavDB 登录 Cookie 已保存到本机</h2>' +
       '<p>凭证只存在这台设备的 LOON 持久化存储里，没有写入 GitHub 仓库。</p>' +
       '<p>域名：' + host + '。现在回到 SenPlayer 重新刮削即可。</p>' +
-      '<p><a href="https://javdb-cookie.local/status">查看状态</a> · v2.19 的网页自动捕获默认关闭，需先在状态页开启「捕获开关」。</p></body></html>' } });
+      '<p><a href="https://javdb582.com/javdb-cookie/status">查看状态</a> · v2.19 的网页自动捕获默认关闭，需先在状态页开启「捕获开关」。</p></body></html>' } });
 }
 
 // v2.19 启动日志：LOON 脚本日志搜 [JavDBScrape] 应能看到这一行。
 // auto-capture=OFF(by switch) 是正常默认状态；speed=HALF 表示半速；
 // DEGRADED 表示账号被停用，正在无 Cookie 模式运行。
-// 看到 v2.18 或更早，说明 LOON 还在跑缓存的旧脚本，需更新插件。
-log('v2.19 loaded | cookie=' + (_sessionCookie ? 'YES' : (_degraded ? 'DEGRADED(no-cookie)' : 'NONE')) +
+// 看到 v2.19 或更早，说明 LOON 还在跑缓存的旧脚本，需更新插件。
+log('v2.19.1 loaded | cookie=' + (_sessionCookie ? 'YES' : (_degraded ? 'DEGRADED(no-cookie)' : 'NONE')) +
     ' | source=' + (_cookieSource || '-') +
     ' | login=' + (_loginVerified ? 'yes' : (_sessionCookie ? 'unknown' : 'no')) +
     ' | host=' + (_cookieHost || LOGIN_HOST + '(default)') +
     ' | auto-capture=' + (_captureEnabled ? 'ON' : 'OFF(by switch)') +
     ' | notify=' + (NOTIFY_ON_CAPTURE ? 'ON' : 'OFF') +
     ' | speed=HALF(gap=' + MIN_GAP_MS + '~' + (MIN_GAP_MS + GAP_JITTER_MS) + 'ms)' +
-    ' | batch=unlimited | persistent-cooldown=OFF');
+    ' | batch=unlimited | persistent-cooldown=OFF | ctrl-page=' + NEW_BASE + '/status');
 if (_degraded) {
   log('DEGRADE ACTIVE -> 账号级风控，暂不回带登录 Cookie；' + new Date(_degradeUntil).toISOString() +
-      ' 后自动恢复。手动恢复：https://javdb-cookie.local/status?restore=1');
+      ' 后自动恢复。手动恢复：https://javdb582.com/javdb-cookie/status?restore=1');
 } else if (!_sessionCookie) {
-  log('WARNING: 尚未获取到登录态 Cookie -> 先在状态页开启捕获开关，再在 Safari 登录 JavDB 并打开任一页面；打开 https://javdb-cookie.local/status 可查看状态。未登录时约 70~80 部会撞配额。');
+  log('WARNING: 尚未获取到登录态 Cookie -> 先在状态页开启捕获开关，再在 Safari 登录 JavDB 并打开任一页面；打开 https://javdb582.com/javdb-cookie/status 可查看状态。未登录时约 70~80 部会撞配额。');
 }
 
 // ============ 顶层分发 ============
 const reqUrl = String(($request && $request.url) || '');
 const hasResp = !(typeof $response === 'undefined' || !$response || typeof $response.body === 'undefined');
-if (reqUrl.indexOf('javdb-cookie.local/set') >= 0) {
+// v2.19.1 控制页入口修复：
+//   .local 是 iOS Bonjour/mDNS 保留域名，Safari 会绕过 LOON 代理直连一台不存在的
+//   主机，导致「服务器已停止响应」。改用已在 [MITM] hostname 内的真实 JavDB 域名
+//   + /javdb-cookie/ 路径，由现有 http-request 规则（javdb*.com）直接触发，
+//   lplugin 规则段无需任何改动。旧 .local 入口仍保留兼容。
+const _cm = reqUrl.match(/\/javdb-cookie\/(set|status|clear)/) ||
+            reqUrl.match(/javdb-cookie\.local\/(set|status|clear)/);
+const ctrlPath = _cm ? _cm[1] : '';
+if (ctrlPath === 'set') {
   handleSetCookie();
-} else if (reqUrl.indexOf('javdb-cookie.local/status') >= 0) {
+} else if (ctrlPath === 'status') {
   handleCookieStatus();
-} else if (reqUrl.indexOf('javdb-cookie.local/clear') >= 0) {
+} else if (ctrlPath === 'clear') {
   handleClearCookie();
 } else if (reqUrl.indexOf('image.tmdb.org') >= 0) {
   handleImage();
