@@ -1,4 +1,4 @@
-// senplayer-javdb-scrape.js v1.2 — LOON 脚本（http-request + http-response 共用）
+// senplayer-javdb-scrape.js v1.3 — LOON 脚本（http-request + http-response 共用）
 // 作用：SenPlayer 刮削走 scrape-sz.senmuse.com 的 /api/scrape/v1/match/batch，
 // 服务端按 TMDB 匹配，日本 AV 番号基本刮不出来。本脚本在 LOON MITM 后：
 //   · http-request 阶段：只把本次刮削请求里的番号条目暂存到 $persistentStore
@@ -20,11 +20,17 @@
 // 封面补齐竖屏 poster（DMM ps 图）与横屏 backdrop（pl 图），backdrops
 // 艺术图列表填入封面；实体 revision 提升，促使 SenPlayer 刷新旧版
 // 无封面实体。
+//
+// v1.3（抓包证实封面 URL 已下发但 SenPlayer 不显示普通字符串图片后）：
+// 封面改用 SenPlayer 原生 $tmdb 编码（/javdb/<番号>.jpg 伪路径），
+// 插件另拦截 image.tmdb.org 的该路径请求并 302 重定向到 JavDB 封面；
+// FC2 等登入页拦截加强（标题含「登入」或详情无番號字段判失败），
+// 缓存键升 v3 作废坏缓存。
 
 const JAVDB_BASE = 'https://javdb.com';
 const JAVDB_UA = 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1';
 const REQ_KEY = 'senplayer_javdb_req_v2';
-const CACHE_KEY = 'senplayer_javdb_cache_v2';
+const CACHE_KEY = 'senplayer_javdb_cache_v3';
 const CACHE_TTL_MS = 30 * 24 * 3600 * 1000;
 const MAX_FETCH_PER_RUN = 12;
 const FETCH_CONCURRENCY = 2;
@@ -273,7 +279,7 @@ function parseDetail(detailHtml, code, detailUrl) {
   const getV = function (labels) { return hasPanel ? panelValue(fields, labels) : fieldValue(plain, labels); };
   const getL = function (labels) { return hasPanel ? panelList(fields, labels) : splitList(fieldListValue(plain, labels)); };
   const foundCode = normalizeCode(getV(['番號', '番号']));
-  if (foundCode && foundCode !== code) return null; // 番号对不上，判失败
+  if (!foundCode || foundCode !== code) return null; // 无番號字段（登入页等）或对不上，判失败
   const ratingRaw = getV(['評分', '评分']);
   let rating = null, ratingCount = 0;
   const rm = ratingRaw.match(/(\d+(?:\.\d+)?)/);
@@ -301,7 +307,7 @@ function parseDetail(detailHtml, code, detailUrl) {
 function pageFailed(status, text) {
   if (status !== 200 || !text) return true;
   if (/Attention Required|Sorry, you have been blocked|Just a moment/.test(text)) return true;
-  if (pageTitle(text).trim() === '登入') return true;
+  if (pageTitle(text).indexOf('登入') >= 0) return true;
   return false;
 }
 function getText(url, cb) {
@@ -380,7 +386,7 @@ function buildEntity(meta, item) {
     overview: overviewParts.length ? overviewParts.join('\n') : (meta.title || meta.code),
     releaseDate: /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate || '') ? meta.releaseDate : '',
     year: year,
-    revision: 2,
+    revision: 3,
     popularity: 0,
     voteAverage: voteAverage,
     voteCount: meta.ratingCount || 0,
@@ -399,7 +405,7 @@ function buildEntity(meta, item) {
     videos: [],
     mediaId: fakeId,
     recommendations: [],
-    metadataSync: { schema: 1, revision: 'javdb-v12-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
+    metadataSync: { schema: 1, revision: 'javdb-v13-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
     detailState: { resources: ['base', 'images', 'videos', 'recommendations', 'credits', 'ratings'], seasons: [], complete: true, updatedAt: new Date(now).toISOString() },
     detailSchema: 6,
     ratings: ratings
@@ -410,22 +416,38 @@ function buildEntity(meta, item) {
   const crew = meta.director
     ? [{ id: String(900000000 + hashNum(meta.director, 90000000)), name: meta.director, job: 'Director', department: 'Directing', image: null }]
     : [];
-  // DMM 封面有竖版小图（ps）与横版大图（pl）两种：poster 用 ps、backdrop 用 pl；
-  // 非 DMM 封面两者共用同一张。backdrops 艺术图列表填入横版封面。
-  let poster = meta.cover || null, backdrop = meta.cover || null;
-  if (meta.cover && /pl\.jpg$/i.test(meta.cover)) poster = meta.cover.replace(/pl\.jpg$/i, 'ps.jpg');
-  if (meta.cover && /ps\.jpg$/i.test(meta.cover)) backdrop = meta.cover.replace(/ps\.jpg$/i, 'pl.jpg');
+  // SenPlayer 只认原生 $tmdb 图片编码，普通 URL 字符串不显示（v1.2 抓包证实）。
+  // 封面编码为 /javdb/<番号>.jpg 伪路径，SenPlayer 请求 image.tmdb.org 时
+  // 由本插件拦截并重定向到缓存里的 JavDB 封面（见 handleImage）。
+  const imgPath = '/javdb/' + meta.code + '.jpg';
   const images = meta.cover
     ? {
-        poster: poster, backdrop: backdrop, posterDetail: poster, backdropDetail: backdrop,
+        poster: { $tmdb: [imgPath, 'w780'] },
+        backdrop: { $tmdb: [imgPath, 'w1280'] },
+        posterDetail: { $tmdb: [imgPath, 'w780'] },
+        backdropDetail: { $tmdb: [imgPath, 'w1280'] },
         logo: null, logoDetail: null,
-        backdrops: [{ detail: backdrop, width: 800, height: 538, aspectRatio: 1.487 }]
+        backdrops: [{ detail: { $tmdb: [imgPath, 'w1280'] }, width: 800, height: 538, aspectRatio: 1.487 }]
       }
     : { poster: null, backdrop: null, posterDetail: null, backdropDetail: null, logo: null, logoDetail: null, backdrops: [] };
   return { entityKey: entityKey, item: entityItem, cast: cast, crew: crew, images: images };
 }
 
 // ---------- 主流程 ----------
+function handleImage() {
+  const url = ($request && $request.url) || '';
+  const m = url.match(/\/javdb\/([A-Za-z0-9-]+)\.jpg/i);
+  if (!m) return $done({});
+  const code = normalizeCode(m[1]) || m[1].toUpperCase();
+  const cache = storeRead(CACHE_KEY) || {};
+  const hit = cache[code];
+  if (hit && hit.meta && hit.meta.cover) {
+    log('image redirect ' + code);
+    return $done({ response: { status: 302, headers: { Location: hit.meta.cover }, body: '' } });
+  }
+  log('image no cover ' + code);
+  $done({});
+}
 function handleRequest() {
   const req = parseJSON(($request && $request.body) || '');
   const codeItems = codeItemsFromRequest(req);
@@ -556,7 +578,9 @@ function handleResponse() {
   pump();
 }
 
-if (typeof $response === 'undefined' || !$response || typeof $response.body === 'undefined') {
+if ($request && $request.url && $request.url.indexOf('image.tmdb.org') >= 0) {
+  handleImage();
+} else if (typeof $response === 'undefined' || !$response || typeof $response.body === 'undefined') {
   handleRequest();
 } else {
   handleResponse();
