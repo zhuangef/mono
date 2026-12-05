@@ -1,4 +1,4 @@
-// senplayer-javdb-scrape.js v2.5 — LOON 脚本（http-request + http-response 共用）
+// senplayer-javdb-scrape.js v2.6 — LOON 脚本（http-request + http-response 共用）
 // 作用：SenPlayer 刮削走 scrape-sz.senmuse.com 的 /api/scrape/v1/match/batch，
 // 服务端按 TMDB 匹配，日本 AV 番号基本刮不出来。本脚本在 LOON MITM 后：
 //   · http-request 阶段：只把本次刮削请求里的番号条目暂存到 $persistentStore
@@ -78,6 +78,10 @@
 // （840×566），竖屏小图是同 slug 的 thumbs 文件（166×236）；
 // poster 改用 thumbs 竖图（取图失败回退 covers）；缓存键升 v8，
 // 路径加 -v25 后缀，revision 提升。
+//
+// v2.6：covers 横图作背景图与艺术图第一张（预览图随后）；JavDB
+// 评分原位置留空（ratings 置空），改作分类第一个标签；路径加
+// -v26 后缀，revision 提升。
 
 const JAVDB_BASE = 'https://javdb.com';
 const JAVDB_UA = 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1';
@@ -469,17 +473,16 @@ function buildEntity(meta, item) {
   const entityKey = 'tmdb:movie:' + fakeId + ':' + language;
   const yearM = String(meta.releaseDate || '').match(/^(\d{4})-/);
   const year = yearM ? parseInt(yearM[1], 10) : 0;
-  let voteAverage = 0;
+  // JavDB 评分原位置留空，改作分类第一个标签（10 分制，4.52 → JavDB 9.0）。
   const ratings = [];
-  if (meta.rating != null) {
-    // JavDB 评分本身是 5 分制，换算为 10 分制显示（4.52 → 9.0）。
-    voteAverage = meta.rating <= 5 ? Math.round(meta.rating * 20) / 10 : meta.rating;
-    ratings.push({ source: 'javdb', label: 'JavDB', value: voteAverage, score: Math.round(voteAverage * 10), votes: meta.ratingCount || 0, scale: 10 });
-  }
   const categories = [];
   (meta.categories || []).forEach(function (name) { if (name && categories.indexOf(name) < 0) categories.push(name); });
   // 分类每 3 个合并为一个标签，组内用 • 隔开；片商与系列不写入分类。
   const genreGroups = [];
+  if (meta.rating != null) {
+    const score10 = meta.rating <= 5 ? Math.round(meta.rating * 20) / 10 : meta.rating;
+    genreGroups.push('JavDB ' + score10.toFixed(1));
+  }
   for (let i = 0; i < categories.length; i += 3) genreGroups.push(categories.slice(i, i + 3).join('•'));
   const overviewParts = [];
   if (meta.studio) overviewParts.push('片商：' + meta.studio);
@@ -497,10 +500,10 @@ function buildEntity(meta, item) {
     overview: overviewParts.length ? overviewParts.join('；') : (meta.title || meta.code),
     releaseDate: /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate || '') ? meta.releaseDate : '',
     year: year,
-    revision: 15,
+    revision: 16,
     popularity: 0,
-    voteAverage: voteAverage,
-    voteCount: meta.ratingCount || 0,
+    voteAverage: 0,
+    voteCount: 0,
     genres: genreGroups.map(function (name, i) { return { id: 900001 + i, name: name }; }),
     detailed: true,
     keywords: [],
@@ -516,13 +519,13 @@ function buildEntity(meta, item) {
     videos: [],
     mediaId: fakeId,
     recommendations: [],
-    metadataSync: { schema: 1, revision: 'javdb-v25-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
+    metadataSync: { schema: 1, revision: 'javdb-v26-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
     detailState: { resources: ['base', 'images', 'videos', 'recommendations', 'credits', 'ratings'], seasons: [], complete: true, updatedAt: new Date(now).toISOString() },
     detailSchema: 6,
     ratings: ratings
   };
   const cast = (meta.actors || []).map(function (name, i) {
-    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v25.jpg', 'w185'] } : null;
+    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v26.jpg', 'w185'] } : null;
     const displayName = meta.actorGenders && meta.actorGenders[name] === '♀' ? '♀' + name : name;
     return { id: String(900000000 + hashNum(name, 90000000)), name: displayName, character: '', image: img, order: i };
   });
@@ -532,9 +535,11 @@ function buildEntity(meta, item) {
   // SenPlayer 只认原生 $tmdb 图片编码，普通 URL 字符串不显示（v1.2 抓包证实）。
   // 封面编码为 /javdb/<番号>.jpg 伪路径，SenPlayer 请求 image.tmdb.org 时
   // 由本插件拦截并重定向到缓存里的 JavDB 封面（见 handleImage）。
-  const imgPath = '/javdb/' + meta.code + '-v25.jpg';
-  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v25.jpg'; });
-  const backdropPath = previewPaths.length ? previewPaths[0] : null;
+  const imgPath = '/javdb/' + meta.code + '-v26.jpg';
+  const coverPath = meta.cover ? '/javdb/' + meta.code + '-c-v26.jpg' : null;
+  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v26.jpg'; });
+  const artworkPaths = (coverPath ? [coverPath] : []).concat(previewPaths);
+  const backdropPath = artworkPaths.length ? artworkPaths[0] : null;
   const images = (meta.posterThumb || meta.cover)
     ? {
         poster: { $tmdb: [imgPath, 'w780'] },
@@ -542,8 +547,8 @@ function buildEntity(meta, item) {
         posterDetail: { $tmdb: [imgPath, 'w780'] },
         backdropDetail: backdropPath ? { $tmdb: [backdropPath, 'w1280'] } : null,
         logo: null, logoDetail: null,
-        backdrops: previewPaths.length
-          ? previewPaths.map(function (p) { return { detail: { $tmdb: [p, 'w1280'] }, width: 800, height: 538, aspectRatio: 1.487 }; })
+        backdrops: artworkPaths.length
+          ? artworkPaths.map(function (p) { return { detail: { $tmdb: [p, 'w1280'] }, width: 800, height: 538, aspectRatio: 1.487 }; })
           : [{ detail: { $tmdb: [imgPath, 'w1280'] }, width: 800, height: 538, aspectRatio: 1.487 }]
       }
     : { poster: null, backdrop: null, posterDetail: null, backdropDetail: null, logo: null, logoDetail: null, backdrops: [] };
@@ -553,12 +558,13 @@ function buildEntity(meta, item) {
 // ---------- 主流程 ----------
 function handleImage() {
   const url = ($request && $request.url) || '';
-  const m = url.match(/\/javdb\/([A-Za-z0-9-]+?)(?:-([pa])(\d+))?-v\d+\.jpg/i);
+  const m = url.match(/\/javdb\/([A-Za-z0-9-]+?)(?:-([pa])(\d+)|-c)?-v\d+\.jpg/i);
   if (!m) return $done({});
   const code = normalizeCode(m[1]) || m[1].toUpperCase();
   const cache = storeRead(CACHE_KEY) || {};
   const hit = cache[code];
   let target = hit && hit.meta ? (hit.meta.posterThumb || hit.meta.cover) : null;
+  if (hit && hit.meta && /-c-v\d+\.jpg/i.test(url)) target = hit.meta.cover || null;
   if (hit && hit.meta && m[2] === 'p') target = (hit.meta.previews || [])[parseInt(m[3], 10)] || null;
   if (hit && hit.meta && m[2] === 'a') {
     const actorName = (hit.meta.actors || [])[parseInt(m[3], 10)];
