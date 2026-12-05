@@ -1,4 +1,4 @@
-// senplayer-javdb-scrape.js v1.4 — LOON 脚本（http-request + http-response 共用）
+// senplayer-javdb-scrape.js v1.5 — LOON 脚本（http-request + http-response 共用）
 // 作用：SenPlayer 刮削走 scrape-sz.senmuse.com 的 /api/scrape/v1/match/batch，
 // 服务端按 TMDB 匹配，日本 AV 番号基本刮不出来。本脚本在 LOON MITM 后：
 //   · http-request 阶段：只把本次刮削请求里的番号条目暂存到 $persistentStore
@@ -30,6 +30,10 @@
 // v1.4（真机日志证实图片请求已命中且已重定向，但 SenPlayer 仍不显示）：
 // 改为请求 URL 重写直取封面（不经 302 跳转），图片路径加 -v14 后缀
 // 避开 SenPlayer 已缓存的失败结果，实体 revision 提升。
+//
+// v1.5（抓包证实 URL 重写只改了路径、authority 仍是 image.tmdb.org，
+// TMDB 返回 404）：改为脚本直接取封面图并以 200 图片响应返回，
+// 图片路径加 -v15 后缀，实体 revision 提升。
 
 const JAVDB_BASE = 'https://javdb.com';
 const JAVDB_UA = 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1';
@@ -390,7 +394,7 @@ function buildEntity(meta, item) {
     overview: overviewParts.length ? overviewParts.join('\n') : (meta.title || meta.code),
     releaseDate: /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate || '') ? meta.releaseDate : '',
     year: year,
-    revision: 4,
+    revision: 5,
     popularity: 0,
     voteAverage: voteAverage,
     voteCount: meta.ratingCount || 0,
@@ -409,7 +413,7 @@ function buildEntity(meta, item) {
     videos: [],
     mediaId: fakeId,
     recommendations: [],
-    metadataSync: { schema: 1, revision: 'javdb-v14-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
+    metadataSync: { schema: 1, revision: 'javdb-v15-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
     detailState: { resources: ['base', 'images', 'videos', 'recommendations', 'credits', 'ratings'], seasons: [], complete: true, updatedAt: new Date(now).toISOString() },
     detailSchema: 6,
     ratings: ratings
@@ -423,7 +427,7 @@ function buildEntity(meta, item) {
   // SenPlayer 只认原生 $tmdb 图片编码，普通 URL 字符串不显示（v1.2 抓包证实）。
   // 封面编码为 /javdb/<番号>.jpg 伪路径，SenPlayer 请求 image.tmdb.org 时
   // 由本插件拦截并重定向到缓存里的 JavDB 封面（见 handleImage）。
-  const imgPath = '/javdb/' + meta.code + '-v14.jpg';
+  const imgPath = '/javdb/' + meta.code + '-v15.jpg';
   const images = meta.cover
     ? {
         poster: { $tmdb: [imgPath, 'w780'] },
@@ -446,10 +450,18 @@ function handleImage() {
   const cache = storeRead(CACHE_KEY) || {};
   const hit = cache[code];
   if (hit && hit.meta && hit.meta.cover) {
-    // 直接把请求 URL 改写到封面地址，由 LOON 取图返回（v1.3 的 302 跳转
-    // 真机日志显示已命中，但 SenPlayer 仍不显示，改直取）。
-    log('image rewrite ' + code);
-    return $done({ url: hit.meta.cover });
+    // 脚本直接取封面图并以 200 图片响应返回：302 跳转 SenPlayer 不显示，
+    // URL 重写又只改路径不改 authority（TMDB 返回 404），故回图。
+    const cover = hit.meta.cover;
+    log('image serve ' + code);
+    $httpClient.get(cover, function (err, resp, data) {
+      if (!err && resp && resp.status === 200 && data) {
+        return $done({ response: { status: 200, headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store' }, body: data } });
+      }
+      log('image fetch failed ' + code);
+      $done({ response: { status: 302, headers: { Location: cover }, body: '' } });
+    });
+    return;
   }
   log('image no cover ' + code);
   $done({});
