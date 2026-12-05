@@ -1,4 +1,4 @@
-// senplayer-javdb-scrape.js v2.8 — LOON 脚本（http-request + http-response 共用）
+// senplayer-javdb-scrape.js v2.9 — LOON 脚本（http-request + http-response 共用）
 // 作用：SenPlayer 刮削走 scrape-sz.senmuse.com 的 /api/scrape/v1/match/batch，
 // 服务端按 TMDB 匹配，日本 AV 番号基本刮不出来。本脚本在 LOON MITM 后：
 //   · http-request 阶段：只把本次刮削请求里的番号条目暂存到 $persistentStore
@@ -90,6 +90,11 @@
 // v2.8（Safari 核对）：FC2 搜索/详情未登录跳登入页，但纯数字
 // 搜索可达卡片；FC2 改纯数字优先搜索，详情被登入墙拦时以搜索
 // 卡片（标题/日期/评分/封面）组装实体；路径加 -v28 后缀，
+// revision 提升。
+//
+// v2.9（Safari 核对）：镜像站 javdb582.com 的 FC2 搜索不跳登入
+// 页；FC2 改走镜像站搜索/详情（主站作后备），外部链接仍写
+// javdb.com；搜索失败改试下一搜索词；路径加 -v29 后缀，
 // revision 提升。
 
 const JAVDB_BASE = 'https://javdb.com';
@@ -245,10 +250,10 @@ function codeVariants(code, raw) {
   const m = code.match(/^(.*?)(\d+)$/);
   if (m && m[2].length <= 4) add(m[1] + m[2].padStart(4, '0'));
   const fc = code.match(/^FC2-(\d+)$/);
-  if (fc) add('FC2-PPV-' + fc[1]);
+  if (fc) { add('FC2-PPV-' + fc[1]); add(fc[1]); }
   return Object.keys(set);
 }
-function findDetailUrl(searchHtml, code, raw) {
+function findDetailUrl(searchHtml, code, raw, base) {
   const variants = codeVariants(code, raw);
   const re = /href=["'](\/v\/[A-Za-z0-9]+)["']/g;
   const matches = [];
@@ -259,7 +264,7 @@ function findDetailUrl(searchHtml, code, raw) {
     const chunk = searchHtml.slice(matches[i].index, end);
     const plainNorm = htmlUnescape(chunk.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, '').toUpperCase();
     for (let j = 0; j < variants.length; j++) {
-      if (plainNorm.indexOf(variants[j]) >= 0) return JAVDB_BASE + matches[i].path;
+      if (plainNorm.indexOf(variants[j]) >= 0) return (base || JAVDB_BASE) + matches[i].path;
     }
   }
   return null;
@@ -429,12 +434,12 @@ function extractSearchThumb(searchHtml, detailUrl) {
   if (!pathM) return null;
   const idx = searchHtml.indexOf(pathM[0]);
   if (idx < 0) return null;
-  const after = searchHtml.slice(idx, idx + 1200).match(/<img[^>]+src=["']([^"']+)["']/i);
+  const after = searchHtml.slice(idx, idx + 1200).match(/<img[^>]+(?:data-src|src)=["']([^"']+)["']/i);
   if (after) return absolutizeUrl(after[1]);
   const before = searchHtml.slice(Math.max(0, idx - 1200), idx);
-  const imgs = before.match(/<img[^>]+src=["']([^"']+)["']/gi);
+  const imgs = before.match(/<img[^>]+(?:data-src|src)=["']([^"']+)["']/gi);
   if (!imgs || !imgs.length) return null;
-  const last = imgs[imgs.length - 1].match(/src=["']([^"']+)["']/i);
+  const last = imgs[imgs.length - 1].match(/(?:data-src|src)=["']([^"']+)["']/i);
   return last ? absolutizeUrl(last[1]) : null;
 }
 function parseSearchCard(searchHtml, detailUrl, code) {
@@ -480,25 +485,35 @@ function fetchJavDB(code, raw, cb) {
   if (m && m[2].length < 4) addTerm(m[1] + m[2].padStart(4, '0'));
   const fc = code.match(/^FC2-(\d+)$/);
   if (fc) addTerm('FC2-PPV-' + fc[1]);
-  let idx = 0;
-  const tryTerm = function () {
-    if (idx >= terms.length) return cb(null, 'notfound');
-    const term = terms[idx++];
-    getText(JAVDB_BASE + '/search?q=' + encodeURIComponent(term) + '&f=all', function (status, text) {
-      if (pageFailed(status, text)) return cb(null, 'failed');
-      const detailUrl = findDetailUrl(text, code, raw);
-      if (!detailUrl) return tryTerm();
-      const posterThumb = extractSearchThumb(text, detailUrl);
-      getText(detailUrl, function (status2, text2) {
-        let meta = pageFailed(status2, text2) ? null : parseDetail(text2, code, detailUrl);
-        if (!meta) meta = parseSearchCard(text, detailUrl, code); // FC2 详情登入墙时以搜索卡片组装
-        if (!meta) return cb(null, 'failed');
-        meta.posterThumb = thumbsUrl(meta.cover) || thumbsUrl(posterThumb) || posterThumb;
-        cb(meta, 'ok');
+  // FC2 走镜像站（不跳登入页），主站作后备。
+  const bases = fcDigits ? ['https://javdb582.com', JAVDB_BASE] : [JAVDB_BASE];
+  let baseIdx = 0;
+  const tryBase = function () {
+    if (baseIdx >= bases.length) return cb(null, 'notfound');
+    const base = bases[baseIdx++];
+    let idx = 0;
+    const tryTerm = function () {
+      if (idx >= terms.length) return tryBase();
+      const term = terms[idx++];
+      getText(base + '/search?q=' + encodeURIComponent(term) + '&f=all', function (status, text) {
+        if (pageFailed(status, text)) { log('search failed ' + code + ' term=' + term + ' status=' + status); return tryTerm(); }
+        const detailUrl = findDetailUrl(text, code, raw, base);
+        log('search ' + code + ' term=' + term + ' detail=' + (detailUrl ? 'yes' : 'no'));
+        if (!detailUrl) return tryTerm();
+        const posterThumb = extractSearchThumb(text, detailUrl);
+        getText(detailUrl, function (status2, text2) {
+          let meta = pageFailed(status2, text2) ? null : parseDetail(text2, code, detailUrl);
+          if (!meta) meta = parseSearchCard(text, detailUrl, code); // 详情登入墙时以搜索卡片组装
+          if (!meta) return cb(null, 'failed');
+          meta.detailUrl = JAVDB_BASE + '/v/' + meta.slug;
+          meta.posterThumb = thumbsUrl(meta.cover) || thumbsUrl(posterThumb) || posterThumb;
+          cb(meta, 'ok');
+        });
       });
-    });
+    };
+    tryTerm();
   };
-  tryTerm();
+  tryBase();
 }
 
 // ---------- 组装成 SenPlayer 刮削实体（结构同抓包里的 TMDB 实体） ----------
@@ -542,7 +557,7 @@ function buildEntity(meta, item) {
     overview: overviewParts.length ? overviewParts.join('；') : (meta.title || meta.code),
     releaseDate: /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate || '') ? meta.releaseDate : '',
     year: year,
-    revision: 18,
+    revision: 19,
     popularity: 0,
     voteAverage: voteAverage,
     voteCount: meta.ratingCount || 0,
@@ -561,13 +576,13 @@ function buildEntity(meta, item) {
     videos: [],
     mediaId: fakeId,
     recommendations: [],
-    metadataSync: { schema: 1, revision: 'javdb-v28-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
+    metadataSync: { schema: 1, revision: 'javdb-v29-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
     detailState: { resources: ['base', 'images', 'videos', 'recommendations', 'credits', 'ratings'], seasons: [], complete: true, updatedAt: new Date(now).toISOString() },
     detailSchema: 6,
     ratings: ratings
   };
   const cast = (meta.actors || []).map(function (name, i) {
-    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v28.jpg', 'w185'] } : null;
+    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v29.jpg', 'w185'] } : null;
     const displayName = meta.actorGenders && meta.actorGenders[name] === '♀' ? '♀' + name : name;
     return { id: String(900000000 + hashNum(name, 90000000)), name: displayName, character: '', image: img, order: i };
   });
@@ -577,9 +592,9 @@ function buildEntity(meta, item) {
   // SenPlayer 只认原生 $tmdb 图片编码，普通 URL 字符串不显示（v1.2 抓包证实）。
   // 封面编码为 /javdb/<番号>.jpg 伪路径，SenPlayer 请求 image.tmdb.org 时
   // 由本插件拦截并重定向到缓存里的 JavDB 封面（见 handleImage）。
-  const imgPath = '/javdb/' + meta.code + '-v28.jpg';
-  const coverPath = meta.cover ? '/javdb/' + meta.code + '-c-v28.jpg' : null;
-  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v28.jpg'; });
+  const imgPath = '/javdb/' + meta.code + '-v29.jpg';
+  const coverPath = meta.cover ? '/javdb/' + meta.code + '-c-v29.jpg' : null;
+  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v29.jpg'; });
   const artworkPaths = (coverPath ? [coverPath] : []).concat(previewPaths);
   const backdropPath = artworkPaths.length ? artworkPaths[0] : null;
   const images = (meta.posterThumb || meta.cover)
