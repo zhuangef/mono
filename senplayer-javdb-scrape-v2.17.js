@@ -1,4 +1,11 @@
-// senplayer-javdb-scrape.js v2.19.2 — LOON 脚本（http-request + http-response 共用）
+// senplayer-javdb-scrape.js v3.0.0 — LOON 脚本（http-request + http-response 共用）
+// ★★★ v3.0.0：刮削源从 JavDB 换成 MetaTube Server（不再抓 javdb 网页）★★★
+//   后端：https://metatube-server.hf.space（公开免费，无需 Token；可在 MT_SERVER 改）
+//   流程：GET /v1/movies/search?q=<番号>&fallback=true -> 取服务端排序首个结果
+//         -> GET /v1/movies/<provider>/<id>?lazy=false 补全详情 -> 映射成 SenPlayer 实体。
+//   源优先级：沿用 MetaTube 服务端默认（FANZA 等官方源在前）；该公开后端 30 个源
+//   不含 JavDB，故不再有 JavDB 的登录 Cookie / 限流 / 封号降级问题。
+//   图片走各源站原始 URL（DMM 等），仍由 handleImage 本地回图；revision 升 30。
 // ★★★ v2.19.2（刮削节点通配修复，重要）：★★★
 //   SenPlayer 把 match/batch 节点从 scrape-sz.senmuse.com 换成了
 //   scrape-hk.senmuse.com，而 lplugin 规则写死 scrape-sz，导致脚本
@@ -249,6 +256,14 @@
 //   LOGIN_COOKIE：完整 Cookie 串（形如 "_jdb_session=xxxx; ..."）。
 //     优先级最高，且不会被自动捕获覆盖。公开仓库里填真实 Cookie 会泄露凭证，
 //     若要用请先私有化仓库；更推荐用 https://javdb582.com/javdb-cookie/set?c=... 注入。
+// ★ v3.0.0 MetaTube 配置（唯一需要改的地方）★
+// 公开免费后端；若不稳定可换成自建 MetaTube Server（如 https://xxx.koyeb.app）。
+// 可用 curl <server>/v1/providers 查看该后端启用了哪些源。
+const MT_SERVER = 'https://metatube-server.hf.space';
+const MT_TOKEN = '';                 // 公开后端留空；自建后端若设了 TOKEN 就填这里
+const MT_FALLBACK = true;             // true=跨源搜索（沿用服务端优先级）；false=仅指定源
+const MT_PROVIDER = '';               // 留空=服务端默认优先级；指定如 FANZA 则只查该源
+const MT_TIMEOUT_MS = 20000;          // 单次 API 超时（靠外层看门狗兜底）
 const LOGIN_COOKIE = '';
 const NEW_BASE = 'https://javdb582.com/javdb-cookie';   // v2.19.1: 控制页入口（真实域名，iOS Safari 可打开）
 //   LOGIN_HOST：仅当「还没有任何自动捕获的 Cookie」时的默认抓取域名。
@@ -274,11 +289,11 @@ const NOTIFY_ON_CAPTURE = true;
 const NOTIFY_MIN_INTERVAL_MS = 30 * 1000;
 // ==================================================================
 
-const JAVDB_BASE = 'https://javdb.com';       // 主站（后备 / 外链用）
+const JAVDB_BASE = 'https://javdb.com';   // v3.0: 仅外链用，抓取已不再访问       // 主站（后备 / 外链用）
 const JAVDB_MIRROR = 'https://javdb582.com';   // 镜像站（后备 / 外链用）
 const JAVDB_UA = 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1';
 const REQ_KEY = 'senplayer_javdb_req_v2';
-const CACHE_KEY = 'senplayer_javdb_cache_v8';
+const CACHE_KEY = 'senplayer_metatube_cache_v9';   // v3.0: 换源，独立缓存空间
 const SESSION_KEY = 'senplayer_javdb_session_v1'; // v2.17: 登录态 Cookie（沿用旧键，兼容 v2.16 注入值）
 const NOTIFY_KEY = 'senplayer_javdb_notify_v1';   // v2.18: 上次通知的 Cookie 指纹/时间，用于去重节流
 const CAPTURE_SWITCH_KEY = 'senplayer_javdb_capture_switch_v1'; // v2.19: 自动捕获开关
@@ -798,12 +813,12 @@ function javdbHeaders(url) {
   };
   // v2.17: 设备自动捕获 / 手动注入 / 常量的登录态 Cookie 对所有 JavDB 域名
   // 无条件回带。哪个域名认这份 Cookie 就在那个域名返回正常搜索页；不认的会
-  // 撞登录墙，由 fetchJavDB 自动换到后备域名。
+  // 撞登录墙，由抓取层自动换后备。
   if (_sessionCookie) head['Cookie'] = _sessionCookie;
   return head;
 }
 // v2.16 节流闸门：进程内预约时隙，保证本次执行内相邻请求间隔。
-// 登录墙(3xx / 被自动跟随成 200 的登录页)不再熔断，交由 fetchJavDB 换站重试；
+// 登录墙(3xx / 被自动跟随成 200 的登录页)不再熔断，交由抓取层换后备；
 // 仅 Cloudflare 403/429/503、挑战页与连续连接异常触发"本次执行内"熔断。
 function getText(url, cb) {
   if (_tripped) return cb(0, '');
@@ -822,7 +837,7 @@ function getText(url, cb) {
       _softFail = 0;
     } else if (loginWall) {
       // 登录墙 = 该域名不认当前 Cookie（或匿名配额耗尽）。不熔断、不清登录态，
-      // 让 fetchJavDB 换到后备域名；已配 Cookie 时明确提示可能已失效。
+      // 让抓取层换后备；已配 Cookie 时明确提示可能已失效。
       log('login wall status=' + status + ' | cookie source=' + (_cookieSource || 'none') +
           ' -> 请在 Safari 登录 JavDB 后打开任一 JavDB 页面以刷新登录态（插件自动捕获）；' +
           '若已登录请勾选「記住我」，并确认 /status 显示 login=yes');
@@ -902,79 +917,118 @@ function parseSearchCard(searchHtml, detailUrl, code) {
 function thumbsUrl(url) {
   return url && url.indexOf('/covers/') >= 0 ? url.replace('/covers/', '/thumbs/') : null;
 }
-function fetchJavDB(code, raw, cb) {
-  // v2.16: 仅本次执行内熔断时跳过，不再有跨执行的持久化冷却
-  if (_tripped) return cb(null, 'blocked');
+// ---------- v3.0.0: MetaTube Server JSON API ----------
+function mtHeaders() {
+  const h = { 'Accept': 'application/json', 'User-Agent': 'MetaTube-Loon/3.0' };
+  if (MT_TOKEN) h['Authorization'] = 'Bearer ' + MT_TOKEN;
+  return h;
+}
+// 通用 JSON GET：带半速节流、超时兜底（外层看门狗再兜一层）。cb(status, obj)
+function getJSON(path, cb, _try) {
+  const url = MT_SERVER.replace(/\/+$/, '') + path;
+  const fire = function () {
+    let settled = false;
+    const finish = function (status, obj) {
+      if (settled) return;
+      settled = true;
+      cb(status, obj);
+    };
+    const timer = later(function () { finish(0, null); }, MT_TIMEOUT_MS + 5000);
+    try {
+      $httpClient.get({ url: url, headers: mtHeaders(), timeout: MT_TIMEOUT_MS }, function (err, resp, data) {
+        const status = err ? 0 : (resp && resp.status ? resp.status : 0);
+        let obj = null;
+        if (status === 200) {
+          try { obj = parseJSON(typeof data === 'string' ? data : JSON.stringify(data || '')); } catch (e) { obj = null; }
+        }
+        finish(status, obj);
+      });
+    } catch (e) {
+      finish(0, null);
+    }
+  };
+  const now = Date.now();
+  const gap = MIN_GAP_MS + Math.floor(Math.random() * GAP_JITTER_MS);
+  const slot = Math.max(now, _lastReqAt) + gap;
+  _lastReqAt = slot;
+  later(fire, slot - now);
+}
+
+// MetaTube MovieInfo -> 脚本内部 meta（字段与 buildEntity 对齐）
+function mapMovieInfo(m, code) {
+  const pick = function (arr) {
+    const out = [];
+    (arr || []).forEach(function (x) {
+      if (x && typeof x === 'string' && x.trim() && out.indexOf(x.trim()) < 0) out.push(x.trim());
+    });
+    return out;
+  };
+  const cover = m.cover_url || m.big_cover_url || m.thumb_url || m.big_thumb_url || '';
+  const thumb = m.thumb_url || m.big_thumb_url || m.cover_url || cover;
+  let score = 0;
+  try { score = parseFloat(m.score || 0) || 0; } catch (e) {}
+  return {
+    code: normalizeCode(m.number || code) || code,
+    title: String(m.title || m.number || code).trim(),
+    summary: String(m.summary || '').trim(),
+    releaseDate: String(m.release_date || '').slice(0, 10),
+    rating: score,                       // MetaTube score 是 5 分制，buildEntity 里按 <=5 换算为 10 分制
+    ratingCount: 0,
+    actors: pick(m.actors),
+    categories: pick(m.genres),
+    studio: String(m.maker || '').trim(),
+    series: String(m.series || '').trim(),
+    director: String(m.director || '').trim(),
+    cover: cover,
+    posterThumb: thumb,                  // 竖图优先（DMM ps 图）
+    previews: pick(m.preview_images),
+    actorImages: {},                     // 详情 API 不含演员图，留空避免额外请求
+    slug: String(m.provider || '') + '/' + String(m.id || ''),
+    detailUrl: String(m.homepage || ''),
+    runtime: parseInt(m.runtime || 0, 10) || 0,
+    source: String(m.provider || 'MetaTube')
+  };
+}
+
+// 按番号搜索 -> 取服务端排序首个 -> 拉详情补全。cb(meta, status)
+function fetchMetaTube(code, raw, cb) {
   const terms = [];
   const addTerm = function (t) { if (t && terms.indexOf(t) < 0) terms.push(t); };
-  // FC2 类改名为 FC2-<数字>，且纯数字搜索优先（FC2 搜索跳登入页，纯数字可达）。
-  const fcDigits = code.match(/^FC2-(\d+)$/);
-  if (fcDigits) { addTerm(fcDigits[1]); addTerm(code); } else { addTerm(raw); addTerm(code); }
-  // 每番号最多 2 个搜索词（换词会成倍放大请求量）。
-  // v2.17: 优先抓"设备登录 Cookie 的来源域名"（自动捕获时记录的 host），
-  // 没有捕获结果才用配置里的 LOGIN_HOST；两站互为后备，撞登录墙自动换站。
-  const primary = (_cookieHost && /^https?:\/\//i.test(_cookieHost))
-    ? String(_cookieHost).replace(/\/+$/, '')
-    : String(LOGIN_HOST).replace(/\/+$/, '');
-  const bases = [];
-  [primary, JAVDB_MIRROR, JAVDB_BASE].forEach(function (b) {
-    if (b && bases.indexOf(b) < 0) bases.push(b);
-  });
-  let baseIdx = 0;
-  let hitLimit = false;
-  const tryBase = function () {
-    if (_tripped) return cb(null, 'blocked');
-    if (baseIdx >= bases.length) return cb(null, hitLimit ? 'failed' : 'notfound');
-    const base = bases[baseIdx++];
-    let idx = 0;
-    const tryTerm = function () {
-      if (_tripped) return cb(null, 'blocked');
-      if (idx >= terms.length) return tryBase();
-      const term = terms[idx++];
-      getText(base + '/search?q=' + encodeURIComponent(term) + '&f=all', function (status, text) {
-        // v2.16: 仅本次执行内熔断时收尾；不再有跨执行的持久化冷却
-        if (_tripped) {
-          hitLimit = true;
-          return cb(null, 'failed');
-        }
-        if (pageFailed(status, text)) {
-          const is3xx = status === 301 || status === 302 || status === 307 || status === 308;
-          if (is3xx || isLoginWall(text)) {
-            // v2.16: 登录墙不熔断，换到后备域名再试（Cookie 可能只对某域名有效）。
-            // 已配登录态仍撞登录墙，getText 会提示 Cookie 失效或域名填错。
-            log('search login wall ' + code + ' @ ' + base + ' status=' + status + ' -> try next host');
-            return tryBase();
-          }
-          if (isRateLimited(status, text)) {
-            hitLimit = true;
-            log('search blocked ' + code + ' term=' + term + ' status=' + status + ' -> stop');
-            return cb(null, 'failed');
-          }
-          log('search failed ' + code + ' term=' + term + ' status=' + status);
-          return tryTerm();
-        }
-        const detailUrl = findDetailUrl(text, code, raw, base);
-        log('search ' + code + ' term=' + term + ' detail=' + (detailUrl ? 'yes' : 'no'));
-        if (!detailUrl) return tryTerm();
-        const posterThumb = extractSearchThumb(text, detailUrl);
-        getText(detailUrl, function (status2, text2) {
-          if (_tripped || isRateLimited(status2, text2)) {
-            hitLimit = true;
-            log('detail blocked ' + code + ' status=' + status2 + ' -> stop');
-            return cb(null, 'failed');
-          }
-          let meta = pageFailed(status2, text2) ? null : parseDetail(text2, code, detailUrl);
-          if (!meta) meta = parseSearchCard(text, detailUrl, code); // 详情登入墙时以搜索卡片组装
-          if (!meta) return cb(null, 'failed');
-          meta.detailUrl = JAVDB_BASE + '/v/' + meta.slug;
-          meta.posterThumb = thumbsUrl(meta.cover) || thumbsUrl(posterThumb) || posterThumb;
-          cb(meta, 'ok');
-        });
+  addTerm(raw); addTerm(code);
+  const doSearch = function (idx) {
+    if (idx >= terms.length) return cb(null, 'notfound');
+    const term = terms[idx];
+    let q = '/v1/movies/search?q=' + encodeURIComponent(term) + '&fallback=' + (MT_FALLBACK ? 'true' : 'false');
+    if (MT_PROVIDER) q += '&provider=' + encodeURIComponent(MT_PROVIDER);
+    getJSON(q, function (status, obj) {
+      if (status !== 200 || !obj) {
+        if (status === 429 || status === 503) { log('metatube search throttled status=' + status + ' ' + code); return cb(null, 'failed'); }
+        log('metatube search failed status=' + status + ' term=' + term + ' ' + code);
+        return doSearch(idx + 1);
+      }
+      const list = Array.isArray(obj.data) ? obj.data : (obj.data && Array.isArray(obj.data.results) ? obj.data.results : []);
+      if (!list.length) {
+        log('metatube search empty ' + code + ' term=' + term);
+        return doSearch(idx + 1);
+      }
+      // 沿用服务端返回顺序（MetaTube 前端也是取 FirstOrDefault，见 MovieProvider.GetMetadata）
+      const first = list[0];
+      const provider = first.provider, id = first.id;
+      if (!provider || !id) return doSearch(idx + 1);
+      log('metatube hit ' + code + ' -> ' + provider + '/' + id + ' (' + list.length + ' results)');
+      // 详情补全（lazy=false 保证摘要/演员/标签齐全，与 Jellyfin 插件一致）
+      getJSON('/v1/movies/' + encodeURIComponent(provider) + '/' + encodeURIComponent(id) + '?lazy=false', function (st2, obj2) {
+        let m = (st2 === 200 && obj2 && obj2.data) ? obj2.data : first;
+        const meta = mapMovieInfo(m, code);
+        if (!meta.title || !meta.code) return cb(null, 'failed');
+        // 详情缺失封面时用搜索结果的封面兜底
+        if (!meta.cover && first.cover_url) meta.cover = first.cover_url;
+        if (!meta.posterThumb && first.thumb_url) meta.posterThumb = first.thumb_url;
+        cb(meta, 'ok');
       });
-    };
-    tryTerm();
+    });
   };
-  tryBase();
+  doSearch(0);
 }
 
 // ---------- 组装成 SenPlayer 刮削实体（结构同抓包里的 TMDB 实体） ----------
@@ -995,7 +1049,7 @@ function buildEntity(meta, item) {
   if (meta.rating != null) {
     // JavDB 评分本身是 5 分制，换算为 10 分制显示（4.52 → 9.0）。
     voteAverage = meta.rating <= 5 ? Math.round(meta.rating * 20) / 10 : meta.rating;
-    ratings.push({ source: 'javdb', label: 'JavDB', value: voteAverage, score: Math.round(voteAverage * 10), votes: meta.ratingCount || 0, scale: 10 });
+    ratings.push({ source: 'metatube', label: (meta.source || 'MetaTube'), value: voteAverage, score: Math.round(voteAverage * 10), votes: meta.ratingCount || 0, scale: 10 });
   }
   const categories = [];
   (meta.categories || []).forEach(function (name) { if (name && categories.indexOf(name) < 0) categories.push(name); });
@@ -1023,7 +1077,7 @@ function buildEntity(meta, item) {
     overview: displayOverview,
     releaseDate: /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate || '') ? meta.releaseDate : '',
     year: year,
-    revision: 28,
+    revision: 30,
     popularity: 0,
     voteAverage: voteAverage,
     voteCount: meta.ratingCount || 0,
@@ -1034,21 +1088,21 @@ function buildEntity(meta, item) {
     status: 'Released',
     tagline: meta.series || meta.studio || meta.code,
     homepage: '',
-    externalIds: { javdb: meta.slug || meta.code },
-    externalUrls: [{ name: 'JavDB', url: meta.detailUrl }],
+    externalIds: { metatube: meta.slug || meta.code },
+    externalUrls: [{ name: meta.source || 'MetaTube', url: meta.detailUrl }],
     numberOfSeasons: 0,
     numberOfEpisodes: 0,
     seasons: [],
     videos: [],
     mediaId: fakeId,
     recommendations: [],
-    metadataSync: { schema: 1, revision: 'javdb-v219-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
+    metadataSync: { schema: 1, revision: 'metatube-v300-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
     detailState: { resources: ['base', 'images', 'videos', 'recommendations', 'credits', 'ratings'], seasons: [], complete: true, updatedAt: new Date(now).toISOString() },
     detailSchema: 6,
     ratings: ratings
   };
   const cast = (meta.actors || []).map(function (name, i) {
-    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v217.jpg', 'w185'] } : null;
+    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v301.jpg', 'w185'] } : null;
     const displayName = meta.actorGenders && meta.actorGenders[name] === '♀' ? '♀' + name : name;
     return { id: String(900000000 + hashNum(name, 90000000)), name: displayName, character: '', image: img, order: i };
   });
@@ -1058,9 +1112,9 @@ function buildEntity(meta, item) {
   // SenPlayer 只认原生 $tmdb 图片编码，普通 URL 字符串不显示（v1.2 抓包证实）。
   // 封面编码为 /javdb/<番号>.jpg 伪路径，SenPlayer 请求 image.tmdb.org 时
   // 由本插件拦截并重定向到缓存里的 JavDB 封面（见 handleImage）。
-  const imgPath = '/javdb/' + meta.code + '-v217.jpg';
-  const coverPath = meta.cover ? '/javdb/' + meta.code + '-c-v217.jpg' : null;
-  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v217.jpg'; });
+  const imgPath = '/javdb/' + meta.code + '-v301.jpg';
+  const coverPath = meta.cover ? '/javdb/' + meta.code + '-c-v301.jpg' : null;
+  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v301.jpg'; });
   const artworkPaths = (coverPath ? [coverPath] : []).concat(previewPaths);
   const backdropPath = artworkPaths.length ? artworkPaths[0] : null;
   const images = (meta.posterThumb || meta.cover)
@@ -1213,7 +1267,7 @@ function handleResponse() {
       codeItems.forEach(function (ci) { if (metas[ci.code]) delete stashNow.byId[ci.id]; });
       storeWrite(REQ_KEY, { ts: Date.now(), byId: stashNow.byId });
     }
-    if (!replaced) { log('no javdb replacement'); return $done({}); }
+    if (!replaced) { log('no metatube replacement'); return $done({}); }
     data.entitiesCount = Object.keys(data.entities).length;
     // identities/files/units 是原始计数（未匹配时 identities 仍为条目数），保持不变。
     log('replaced=' + replaced + ' entities=' + data.entitiesCount);
@@ -1244,10 +1298,10 @@ function handleResponse() {
     while (active < FETCH_CONCURRENCY && next < fetchList.length) {
       const code = fetchList[next++];
       active++;
-      fetchJavDB(code, rawByCode[code], function (meta, status) {
+      fetchMetaTube(code, rawByCode[code], function (meta, status) {
         if (doneFlag) return;
         active--; finished++;
-        log('javdb ' + code + ' ' + status + (meta ? ' cover=' + (meta.cover ? 'yes' : 'no') + ' actors=' + meta.actors.length : ''));
+        log('metatube ' + code + ' ' + status + (meta ? ' source=' + (meta.source || '?') + ' cover=' + (meta.cover ? 'yes' : 'no') + ' actors=' + meta.actors.length : ''));
         if (meta) {
           metas[code] = meta;
           cache[code] = { ts: Date.now(), meta: meta };
@@ -1454,8 +1508,8 @@ function handleCookieStatus() {
   try { if (nRec && nRec.ts) notifyTs = new Date(nRec.ts).toISOString(); } catch (e) {}
   const ok = !!val;
   const body = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
-    '<title>JavDB 登录态状态</title></head><body style="font:15px -apple-system;padding:20px;line-height:1.7;max-width:680px">' +
-    '<h2>JavDB 登录态状态（v2.19）</h2>' +
+    '<title>MetaTube 刮削状态</title></head><body style="font:15px -apple-system;padding:20px;line-height:1.7;max-width:680px">' +
+    '<h2>MetaTube 刮削状态（v3.0.0）</h2><p style="padding:10px;border-radius:8px;background:#e3f2fd">当前刮削源为 <b>MetaTube Server</b>（' + MT_SERVER + '），已不再抓取 JavDB 网页；下方 Cookie 相关设置仅作兼容保留，不影响刮削。</p>' +
     (switchMsg ? '<p style="padding:10px;border-radius:8px;background:#e8f5e9">' + switchMsg + '</p>' : '') +
     (restoreMsg ? '<p style="padding:10px;border-radius:8px;background:#e8f5e9">' + restoreMsg + '</p>' : '') +
     (testResult ? '<p style="padding:10px;border-radius:8px;background:#e3f2fd">' + testResult + '</p>' : '') +
@@ -1547,14 +1601,10 @@ function handleSetCookie() {
 // auto-capture=OFF(by switch) 是正常默认状态；speed=HALF 表示半速；
 // DEGRADED 表示账号被停用，正在无 Cookie 模式运行。
 // 看到 v2.19.1 或更早，说明 LOON 还在跑缓存的旧脚本，需更新插件。
-log('v2.19.2 loaded | cookie=' + (_sessionCookie ? 'YES' : (_degraded ? 'DEGRADED(no-cookie)' : 'NONE')) +
-    ' | source=' + (_cookieSource || '-') +
-    ' | login=' + (_loginVerified ? 'yes' : (_sessionCookie ? 'unknown' : 'no')) +
-    ' | host=' + (_cookieHost || LOGIN_HOST + '(default)') +
-    ' | auto-capture=' + (_captureEnabled ? 'ON' : 'OFF(by switch)') +
-    ' | notify=' + (NOTIFY_ON_CAPTURE ? 'ON' : 'OFF') +
+log('v3.0.0 loaded | backend=' + MT_SERVER + ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
+    ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') +
     ' | speed=HALF(gap=' + MIN_GAP_MS + '~' + (MIN_GAP_MS + GAP_JITTER_MS) + 'ms)' +
-    ' | batch=unlimited | persistent-cooldown=OFF | ctrl-page=' + NEW_BASE + '/status');
+    ' | batch=unlimited | cache=metatube-v9');
 if (_degraded) {
   log('DEGRADE ACTIVE -> 账号级风控，暂不回带登录 Cookie；' + new Date(_degradeUntil).toISOString() +
       ' 后自动恢复。手动恢复：https://javdb582.com/javdb-cookie/status?restore=1');
