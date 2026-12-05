@@ -1,0 +1,47 @@
+#!name=SenPlayer 番号刮削(JavDB) v2.17 登录态自动捕获版
+#!desc=用 JavDB 数据替换 TMDB 匹配结果；v2.17 自动从网页请求头捕获设备已登录的 JavDB Cookie 并保存，无需手动复制粘贴，消除匿名配额(302 登录墙)，支持一次刮完整个文件夹。非番号影片放行。
+#!author=Muse
+#!icon=https://raw.githubusercontent.com/Loon0x00/loon/main/icon.png
+#!homepage=https://nsloon.app
+
+# ==================== 安装前必读 ====================
+# 1. 把 senplayer-javdb-scrape-v2.17.js 上传到仓库（或任意可公开访问的 URL），
+#    将下面【五处】script-path 换成上传后的实际 Raw 地址。
+# 2. ★ 使用方式（不再需要复制 Cookie）：
+#    a. 在 Safari 登录 JavDB（主站或你常用的镜像站），建议勾选「記住我」；
+#    b. 登录后随便打开一个 JavDB 页面或刷新一次 —— 插件会自动从请求头
+#       捕获登录态 Cookie，保存到本机 LOON 持久化存储，并自动跟随登录域名；
+#    c. 打开 https://javdb-cookie.local/status 可查看是否已捕获成功（脱敏页）；
+#    d. 回到 SenPlayer 刮削即可，整文件夹一次刮完。
+# 3. ★ 关键前提：下面 [MITM] hostname 必须包含你访问的 JavDB 域名，
+#    否则 LOON 不会解密 HTTPS，脚本读不到请求头 Cookie。
+#    已内置 javdb.com / javdb582.com / javdb5.com / *.javdb.com；
+#    若你用别的镜像域名，把域名加进 hostname（规则正则已覆盖 javdb<数字>.com）。
+# 4. LOON 内导入本插件并信任 LOON CA；脚本更新后必须「更新插件」，
+#    LOON 会缓存远程脚本。确认方式：日志搜 [JavDBScrape]，应出现
+#    "v2.17 loaded | ... | auto-capture=ON"。看到 v2.16 仍在跑缓存旧脚本。
+#    看到 "auto-cookie CAPTURED host=..." 即自动捕获成功。
+# 5. 番号影片文件名/路径需含番号（如 ABP-984.mp4），识别不到的条目原样放行。
+#
+# ==================== 版本差异 ====================
+# v2.16 要手动复制 Cookie 粘进脚本 / 走 /set 注入，且 LOGIN_HOST 要手填。
+# v2.17 全自动：新增一条 http-request 规则拦截 JavDB 域名，从「请求头
+# Cookie」读取浏览器已持有的登录态并保存 —— 这是 v2.15 失败点（当时想从
+# 响应头 Set-Cookie 抓，Loon Tunnel 不透传，真机日志 session=no）的根因解。
+# 捕获全程旁路：只读 header + 存盘，$done({}) 原样放行，不影响正常浏览。
+# 另加「只升级不降级」：匿名 session 不会覆盖已确认的登录 Cookie；重新登录
+# 后 Cookie 变化会自动升级覆盖；抓取域名自动跟随捕获时的 host。
+#
+# 登录态消除的是「匿名配额(302 登录墙)」；Cloudflare 的 IP 层 403 与登录无关，
+# 上千次请求仍可能触发。已保留 700ms 节流与进程内熔断（下个 batch 自动重试），
+# 必要时把脚本里 MIN_GAP_MS 调大到 1000~1500，或切换网络换出口 IP。
+
+[Script]
+http-request ^https://scrape-sz\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/senplayer-javdb-scrape-v2.17.js, requires-body=true, timeout=5, tag=JavDBScrape-Req
+http-response ^https://scrape-sz\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/senplayer-javdb-scrape-v2.17.js, requires-body=true, timeout=120, tag=JavDBScrape-Resp
+http-request ^https://image\.tmdb\.org/t/p/[^/]+/javdb/ script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/senplayer-javdb-scrape-v2.17.js, timeout=5, tag=JavDBScrape-Img
+http-request ^https://javdb-cookie\.local/(set|status|clear) script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/senplayer-javdb-scrape-v2.17.js, timeout=5, tag=JavDBScrape-CookiePage
+http-request ^https://(?:[a-z0-9-]+\.)?javdb[0-9]*\.com/ script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/senplayer-javdb-scrape-v2.17.js, timeout=5, tag=JavDBScrape-AutoCookie
+
+[MITM]
+hostname = scrape-sz.senmuse.com, image.tmdb.org, javdb-cookie.local, javdb.com, javdb582.com, javdb5.com, *.javdb.com
