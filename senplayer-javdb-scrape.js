@@ -1,4 +1,4 @@
-// senplayer-javdb-scrape.js v1.8 — LOON 脚本（http-request + http-response 共用）
+// senplayer-javdb-scrape.js v1.9 — LOON 脚本（http-request + http-response 共用）
 // 作用：SenPlayer 刮削走 scrape-sz.senmuse.com 的 /api/scrape/v1/match/batch，
 // 服务端按 TMDB 匹配，日本 AV 番号基本刮不出来。本脚本在 LOON MITM 后：
 //   · http-request 阶段：只把本次刮削请求里的番号条目暂存到 $persistentStore
@@ -48,11 +48,16 @@
 // 评分 5 分制；简介删除片商/系列/导演/演员，片商与系列各占一个
 // 标签跟在分类后；女性演员名字前加 ♀；外部链接只保留 JavDB；
 // 缓存键升 v5，路径加 -v18 后缀，revision 提升。
+//
+// v1.9：封面改用搜索结果页小图（posterThumb）；简介只保留番号标题；
+// JavDB 评分 score 改 value*10（5 分制显示）；片商与系列各占一个
+// 评分字段（ratings 条目）；女性演员按 ♀/红色字体判定加 ♀ 前缀；
+// 缓存键升 v6，路径加 -v19 后缀，revision 提升。
 
 const JAVDB_BASE = 'https://javdb.com';
 const JAVDB_UA = 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1';
 const REQ_KEY = 'senplayer_javdb_req_v2';
-const CACHE_KEY = 'senplayer_javdb_cache_v5';
+const CACHE_KEY = 'senplayer_javdb_cache_v6';
 const CACHE_TTL_MS = 30 * 24 * 3600 * 1000;
 const MAX_FETCH_PER_RUN = 12;
 const FETCH_CONCURRENCY = 2;
@@ -309,12 +314,12 @@ function extractActorImages(html, cover) {
 }
 function extractActorGenders(html) {
   const genders = {};
-  const re = /<a[^>]+href=["'][^"']*\/actors\/[A-Za-z0-9_-]+["'][^>]*>([\s\S]*?)<\/a>([\s\S]{0,120}?)(?=<a[^>]+href=["'][^"']*\/actors\/|<\/span>|<\/div>|$)/gi;
+  const re = /(<a[^>]+href=["'][^"']*\/actors\/[A-Za-z0-9_-]+["'][^>]*>)([\s\S]*?)<\/a>([\s\S]{0,120}?)(?=<a[^>]+href=["'][^"']*\/actors\/|<\/span>|<\/div>|$)/gi;
   let m;
   while ((m = re.exec(html))) {
-    const name = stripTags(m[1]);
-    const around = m[1] + m[2];
-    if (name && (around.indexOf('♀') >= 0 || /female/i.test(around))) genders[name] = '♀';
+    const name = stripTags(m[2]);
+    const around = m[1] + m[2] + m[3];
+    if (name && (around.indexOf('♀') >= 0 || /female|has-text-danger|text-danger|is-danger|#ff3860|#e91e63|color:\s*red/i.test(around))) genders[name] = '♀';
   }
   return genders;
 }
@@ -381,6 +386,19 @@ function getText(url, cb) {
     try { $httpClient.get(url, done); } catch (e2) { cb(0, ''); }
   }
 }
+function extractSearchThumb(searchHtml, detailUrl) {
+  const pathM = String(detailUrl).match(/\/v\/[A-Za-z0-9]+/);
+  if (!pathM) return null;
+  const idx = searchHtml.indexOf(pathM[0]);
+  if (idx < 0) return null;
+  const after = searchHtml.slice(idx, idx + 1200).match(/<img[^>]+src=["']([^"']+)["']/i);
+  if (after) return absolutizeUrl(after[1]);
+  const before = searchHtml.slice(Math.max(0, idx - 1200), idx);
+  const imgs = before.match(/<img[^>]+src=["']([^"']+)["']/gi);
+  if (!imgs || !imgs.length) return null;
+  const last = imgs[imgs.length - 1].match(/src=["']([^"']+)["']/i);
+  return last ? absolutizeUrl(last[1]) : null;
+}
 function fetchJavDB(code, raw, cb) {
   const terms = [];
   const addTerm = function (t) { if (t && terms.indexOf(t) < 0) terms.push(t); };
@@ -397,10 +415,12 @@ function fetchJavDB(code, raw, cb) {
       if (pageFailed(status, text)) return cb(null, 'failed');
       const detailUrl = findDetailUrl(text, code, raw);
       if (!detailUrl) return tryTerm();
+      const posterThumb = extractSearchThumb(text, detailUrl);
       getText(detailUrl, function (status2, text2) {
         if (pageFailed(status2, text2)) return cb(null, 'failed');
         const meta = parseDetail(text2, code, detailUrl);
         if (!meta) return cb(null, 'failed');
+        if (posterThumb) meta.posterThumb = posterThumb;
         cb(meta, 'ok');
       });
     });
@@ -426,16 +446,16 @@ function buildEntity(meta, item) {
   if (meta.rating != null) {
     // JavDB 评分本身是 5 分制，原样使用（不再换算 10 分制）。
     voteAverage = meta.rating <= 5 ? meta.rating : Math.round(meta.rating * 5) / 10;
-    ratings.push({ source: 'javdb', label: 'JavDB', value: voteAverage, score: Math.round(voteAverage * 20), votes: meta.ratingCount || 0, scale: 5 });
+    ratings.push({ source: 'javdb', label: 'JavDB', value: voteAverage, score: Math.round(voteAverage * 10), votes: meta.ratingCount || 0, scale: 5 });
   }
   const categories = [];
   (meta.categories || []).forEach(function (name) { if (name && categories.indexOf(name) < 0) categories.push(name); });
-  // SenPlayer 分类标签显示不全：每 3 个分类合并为一个标签，组内用 • 隔开；
-  // 片商与系列各占一个标签跟在分类标签后。
+  // 片商与系列各占一个评分字段（ratings 条目，排在 JavDB 评分后）。
+  if (meta.studio) ratings.push({ source: 'studio', label: meta.studio, value: 0, score: 0, votes: 0, scale: 5 });
+  if (meta.series) ratings.push({ source: 'series', label: meta.series, value: 0, score: 0, votes: 0, scale: 5 });
+  // SenPlayer 分类标签显示不全：每 3 个分类合并为一个标签，组内用 • 隔开。
   const genreGroups = [];
   for (let i = 0; i < categories.length; i += 3) genreGroups.push(categories.slice(i, i + 3).join('•'));
-  if (meta.studio) genreGroups.push(meta.studio);
-  if (meta.series) genreGroups.push(meta.series);
   const now = Date.now();
   const entityItem = {
     provider: 'tmdb',
@@ -444,10 +464,10 @@ function buildEntity(meta, item) {
     language: language,
     title: meta.title || meta.code,
     originalTitle: meta.title || meta.code,
-    overview: '',
+    overview: meta.title || meta.code,
     releaseDate: /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate || '') ? meta.releaseDate : '',
     year: year,
-    revision: 8,
+    revision: 9,
     popularity: 0,
     voteAverage: voteAverage,
     voteCount: meta.ratingCount || 0,
@@ -466,13 +486,13 @@ function buildEntity(meta, item) {
     videos: [],
     mediaId: fakeId,
     recommendations: [],
-    metadataSync: { schema: 1, revision: 'javdb-v18-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
+    metadataSync: { schema: 1, revision: 'javdb-v19-' + (meta.slug || meta.code), checkedAt: now, nextCheckAt: now + CACHE_TTL_MS },
     detailState: { resources: ['base', 'images', 'videos', 'recommendations', 'credits', 'ratings'], seasons: [], complete: true, updatedAt: new Date(now).toISOString() },
     detailSchema: 6,
     ratings: ratings
   };
   const cast = (meta.actors || []).map(function (name, i) {
-    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v18.jpg', 'w185'] } : null;
+    const img = meta.actorImages && meta.actorImages[name] ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v19.jpg', 'w185'] } : null;
     const displayName = meta.actorGenders && meta.actorGenders[name] === '♀' ? '♀' + name : name;
     return { id: String(900000000 + hashNum(name, 90000000)), name: displayName, character: '', image: img, order: i };
   });
@@ -482,9 +502,9 @@ function buildEntity(meta, item) {
   // SenPlayer 只认原生 $tmdb 图片编码，普通 URL 字符串不显示（v1.2 抓包证实）。
   // 封面编码为 /javdb/<番号>.jpg 伪路径，SenPlayer 请求 image.tmdb.org 时
   // 由本插件拦截并重定向到缓存里的 JavDB 封面（见 handleImage）。
-  const imgPath = '/javdb/' + meta.code + '-v18.jpg';
-  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v18.jpg'; });
-  const images = meta.cover
+  const imgPath = '/javdb/' + meta.code + '-v19.jpg';
+  const previewPaths = (meta.previews || []).map(function (_, i) { return '/javdb/' + meta.code + '-p' + i + '-v19.jpg'; });
+  const images = (meta.posterThumb || meta.cover)
     ? {
         poster: { $tmdb: [imgPath, 'w780'] },
         backdrop: null,
@@ -507,7 +527,7 @@ function handleImage() {
   const code = normalizeCode(m[1]) || m[1].toUpperCase();
   const cache = storeRead(CACHE_KEY) || {};
   const hit = cache[code];
-  let target = hit && hit.meta ? hit.meta.cover : null;
+  let target = hit && hit.meta ? (hit.meta.posterThumb || hit.meta.cover) : null;
   if (hit && hit.meta && m[2] === 'p') target = (hit.meta.previews || [])[parseInt(m[3], 10)] || null;
   if (hit && hit.meta && m[2] === 'a') {
     const actorName = (hit.meta.actors || [])[parseInt(m[3], 10)];
