@@ -1,4 +1,14 @@
-// senplayer-javdb-scrape.js v2.19.1 — LOON 脚本（http-request + http-response 共用）
+// senplayer-javdb-scrape.js v2.19.2 — LOON 脚本（http-request + http-response 共用）
+// ★★★ v2.19.2（刮削节点通配修复，重要）：★★★
+//   SenPlayer 把 match/batch 节点从 scrape-sz.senmuse.com 换成了
+//   scrape-hk.senmuse.com，而 lplugin 规则写死 scrape-sz，导致脚本
+//   从不执行：抓包只有一条 200，没有任何 [JavDBScrape] 日志。
+//   修复：lplugin [Script] 改为 ^https://[a-z0-9-]+\.senmuse\.com/...
+//   （通配所有地区节点），[MITM] 增加 *.senmuse.com。
+//   ★ 这次 lplugin 规则段已改，必须在 LOON 里「更新插件」或重新导入
+//     一次才能生效；只覆盖 JS 同名文件不够。
+//   脚本新增 match/batch HIT 诊断日志，会打印实际命中的节点域名。
+//   revision 保持 28、图片路径仍 -v217，不重拉封面。
 // v2.19.1：修复控制页入口。iOS 的 .local 是 Bonjour 保留域名，Safari 会绕过代理
 // 直连不存在的主机并报「服务器已停止响应」。所有 status/set/clear 入口已改为
 // https://javdb582.com/javdb-cookie/... （真实域名 + 已有 MITM/规则覆盖），
@@ -48,7 +58,8 @@
 //            或填下方「用户配置区」的 LOGIN_COOKIE（优先级最高）。
 //   详见配套《v2.18-通知说明.md》。未捕获且未配置则退回匿名模式（约 70~80 部
 //   仍会撞配额）；插件日志会明确提示去登录一次 JavDB。
-// 作用：SenPlayer 刮削走 scrape-sz.senmuse.com 的 /api/scrape/v1/match/batch，
+// 作用：SenPlayer 刮削走 scrape-<地区>.senmuse.com（节点会变，如 hk/sz/sg）
+//       的 /api/scrape/v1/match/batch，
 // 服务端按 TMDB 匹配，日本 AV 番号基本刮不出来。本脚本在 LOON MITM 后：
 //   · http-request 阶段：只把本次刮削请求里的番号条目暂存到 $persistentStore
 //     （http-response 阶段未必能读到请求体），请求本身原样放行；
@@ -1535,8 +1546,8 @@ function handleSetCookie() {
 // v2.19 启动日志：LOON 脚本日志搜 [JavDBScrape] 应能看到这一行。
 // auto-capture=OFF(by switch) 是正常默认状态；speed=HALF 表示半速；
 // DEGRADED 表示账号被停用，正在无 Cookie 模式运行。
-// 看到 v2.19 或更早，说明 LOON 还在跑缓存的旧脚本，需更新插件。
-log('v2.19.1 loaded | cookie=' + (_sessionCookie ? 'YES' : (_degraded ? 'DEGRADED(no-cookie)' : 'NONE')) +
+// 看到 v2.19.1 或更早，说明 LOON 还在跑缓存的旧脚本，需更新插件。
+log('v2.19.2 loaded | cookie=' + (_sessionCookie ? 'YES' : (_degraded ? 'DEGRADED(no-cookie)' : 'NONE')) +
     ' | source=' + (_cookieSource || '-') +
     ' | login=' + (_loginVerified ? 'yes' : (_sessionCookie ? 'unknown' : 'no')) +
     ' | host=' + (_cookieHost || LOGIN_HOST + '(default)') +
@@ -1554,6 +1565,11 @@ if (_degraded) {
 // ============ 顶层分发 ============
 const reqUrl = String(($request && $request.url) || '');
 const hasResp = !(typeof $response === 'undefined' || !$response || typeof $response.body === 'undefined');
+// v2.19.2 命中诊断：确认 LOON 规则是否匹配到当前刮削节点，换节点时一眼可见。
+if (reqUrl.indexOf('/api/scrape/v1/match/batch') >= 0) {
+  const _hitHost = (reqUrl.match(/^https?:\/\/([^/?#]+)/i) || [null, '?'])[1];
+  log('match/batch HIT | node=' + _hitHost + ' | stage=' + (hasResp ? 'response' : 'request'));
+}
 // v2.19.1 控制页入口修复：
 //   .local 是 iOS Bonjour/mDNS 保留域名，Safari 会绕过 LOON 代理直连一台不存在的
 //   主机，导致「服务器已停止响应」。改用已在 [MITM] hostname 内的真实 JavDB 域名
