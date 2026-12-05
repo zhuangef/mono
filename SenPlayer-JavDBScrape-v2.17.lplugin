@@ -1,40 +1,52 @@
-#!name=SenPlayer 番号刮削(JavDB) v2.17 登录态自动捕获版
-#!desc=用 JavDB 数据替换 TMDB 匹配结果；v2.17 自动从网页请求头捕获设备已登录的 JavDB Cookie 并保存，无需手动复制粘贴，消除匿名配额(302 登录墙)，支持一次刮完整个文件夹。非番号影片放行。
+#!name=SenPlayer 番号刮削(JavDB) v2.19 账号风控自适应版
+#!desc=用 JavDB 数据替换 TMDB 匹配结果；v2.19 半速刮削、账号停用自动降级为无 Cookie 模式、Cookie 自动捕获带手动开关（默认关闭）、分类标签合并为单组。非番号影片放行。
 #!author=Muse
 #!icon=https://raw.githubusercontent.com/Loon0x00/loon/main/icon.png
 #!homepage=https://nsloon.app
 
 # ==================== 安装前必读 ====================
-# 1. 把 senplayer-javdb-scrape-v2.17.js 上传到仓库（或任意可公开访问的 URL），
-#    将下面【五处】script-path 换成上传后的实际 Raw 地址。
-# 2. ★ 使用方式（不再需要复制 Cookie）：
-#    a. 在 Safari 登录 JavDB（主站或你常用的镜像站），建议勾选「記住我」；
-#    b. 登录后随便打开一个 JavDB 页面或刷新一次 —— 插件会自动从请求头
-#       捕获登录态 Cookie，保存到本机 LOON 持久化存储，并自动跟随登录域名；
-#    c. 打开 https://javdb-cookie.local/status 可查看是否已捕获成功（脱敏页）；
-#    d. 回到 SenPlayer 刮削即可，整文件夹一次刮完。
-# 3. ★ 关键前提：下面 [MITM] hostname 必须包含你访问的 JavDB 域名，
+# 1. 把同名 JS 上传到仓库即可（本插件五处 script-path 指向的地址不变），
+#    在 LOON 里「更新插件」刷新远程脚本缓存。★ 本文件规则段从 v2.17 起
+#    从未改动，不需要重新导入插件、不需要换 URL、不需要改文件名。
+# 2. ★ Cookie 捕获开关（v2.19 起默认【关闭】）：
+#    默认状态下浏览 JavDB 网页，脚本完全旁路（不读请求头、不写盘、不通知）。
+#    需要捕获登录态时，Safari 打开下面这个地址打开开关：
+#       https://javdb-cookie.local/status?capture=on
+#    然后在 Safari 登录 JavDB（建议勾选「記住我」），随便打开任一页面，
+#    插件会自动捕获并弹出 LOON 通知。捕获完成后关回去：
+#       https://javdb-cookie.local/status?capture=off
+#    查看状态/操作入口：https://javdb-cookie.local/status
+#    （已保存的 Cookie 不受开关影响，刮削照常回带。）
+# 3. ★ 账号被临时停用（「浏览速度远超正常用户 / 异常采集」）：
+#    脚本会自动停止回带登录 Cookie，降级为匿名模式并继续半速刮削，
+#    已保存的 Cookie 不删除，到期自动恢复；也可在状态页点
+#    「♻️ 恢复登录态模式」( ?restore=1 ) 提前切回。
+# 4. ★ 关键前提：[MITM] hostname 必须包含你访问的 JavDB 域名，
 #    否则 LOON 不会解密 HTTPS，脚本读不到请求头 Cookie。
-#    已内置 javdb.com / javdb582.com / javdb5.com / *.javdb.com；
-#    若你用别的镜像域名，把域名加进 hostname（规则正则已覆盖 javdb<数字>.com）。
-# 4. LOON 内导入本插件并信任 LOON CA；脚本更新后必须「更新插件」，
-#    LOON 会缓存远程脚本。确认方式：日志搜 [JavDBScrape]，应出现
-#    "v2.17 loaded | ... | auto-capture=ON"。看到 v2.16 仍在跑缓存旧脚本。
-#    看到 "auto-cookie CAPTURED host=..." 即自动捕获成功。
-# 5. 番号影片文件名/路径需含番号（如 ABP-984.mp4），识别不到的条目原样放行。
+#    已内置 javdb.com / javdb582.com / javdb5.com / *.javdb.com。
+# 5. LOON 内导入本插件并信任 LOON CA；脚本更新后必须「更新插件」。
+#    确认方式：日志搜 [JavDBScrape]，应出现
+#    "v2.19 loaded | ... | auto-capture=OFF(by switch) | speed=HALF ..."。
+#    看到 v2.18 或更早说明还在跑缓存旧脚本。
 #
 # ==================== 版本差异 ====================
-# v2.16 要手动复制 Cookie 粘进脚本 / 走 /set 注入，且 LOGIN_HOST 要手填。
-# v2.17 全自动：新增一条 http-request 规则拦截 JavDB 域名，从「请求头
-# Cookie」读取浏览器已持有的登录态并保存 —— 这是 v2.15 失败点（当时想从
-# 响应头 Set-Cookie 抓，Loon Tunnel 不透传，真机日志 session=no）的根因解。
-# 捕获全程旁路：只读 header + 存盘，$done({}) 原样放行，不影响正常浏览。
-# 另加「只升级不降级」：匿名 session 不会覆盖已确认的登录 Cookie；重新登录
-# 后 Cookie 变化会自动升级覆盖；抓取域名自动跟随捕获时的 host。
+# v2.17 自动从网页请求头捕获登录 Cookie（消除匿名 302 登录墙）。
+# v2.18 捕获成功弹 LOON 通知（脱敏 + 30 秒去抖）。
+# v2.19 四点改动：
+#   1) 半速：相邻请求间隔 700~1100ms → 1400~2200ms（脚本顶部
+#      MIN_GAP_MS / GAP_JITTER_MS 可调；想再慢按等比放大）。
+#   2) 账号停用自动降级：识别停用提示页，或带登录态连续 status=0
+#      （NO Response Header）判定为账号级风控，写本机降级标记，
+#      本次及后续 batch 一律不回带 Cookie；按页面恢复时间到期自动切回，
+#      解析不到则默认 24h，支持 /status?restore=1 手动恢复。
+#   3) 捕获开关：默认关闭，仅手动开启时才读网页请求头并写盘。
+#      开关走 /status 的 query 参数，故 lplugin 规则完全不用改。
+#   4) 分类标签不再每 3 个分组，全部用 • 串成一整组；revision 升 28，
+#      图片路径仍 -v217 后缀，避免整个媒体库重新拉封面。
 #
-# 登录态消除的是「匿名配额(302 登录墙)」；Cloudflare 的 IP 层 403 与登录无关，
-# 上千次请求仍可能触发。已保留 700ms 节流与进程内熔断（下个 batch 自动重试），
-# 必要时把脚本里 MIN_GAP_MS 调大到 1000~1500，或切换网络换出口 IP。
+# 登录态消除的是「匿名配额(302 登录墙)」；Cloudflare 的 IP 层 403 与登录
+# 无关，上千次请求仍可能触发。半速已降低账号级风控概率；若仍被封，
+# 可把 MIN_GAP_MS 再调大（如 2100），或切换网络换出口 IP。
 
 [Script]
 http-request ^https://scrape-sz\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/senplayer-javdb-scrape-v2.17.js, requires-body=true, timeout=5, tag=JavDBScrape-Req
