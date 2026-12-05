@@ -1,0 +1,31 @@
+#!name=SenPlayer 番号刮削(JavDB) v2.13 限流修复版
+#!desc=SenPlayer 刮削番号影片时，用 JavDB 数据替换 TMDB 匹配结果；v2.13 修复批量刮削(100+)时 JavDB 限流报错：全局请求节流+限流退避重试+断点续刮。非番号影片放行，不影响正常刮削。
+#!author=Muse
+#!icon=https://raw.githubusercontent.com/Loon0x00/loon/main/icon.png
+#!homepage=https://nsloon.app
+
+# 安装前必读：
+# 1. 先把 senplayer-javdb-scrape-v2.13.js 上传到你的仓库/图床等可公开访问的 URL；
+#    将下面三处 script-path 的地址替换成你上传后的实际 Raw 地址；
+# 2. LOON 内导入本插件，并确认已安装信任 LOON CA（抓包能看到 scrape-sz.senmuse.com 明文即已就绪）；
+# 3. 更新脚本后要在 LOON 里更新插件，LOON 会缓存远程脚本，不更新就还在跑旧版；
+# 4. 前置条件：番号影片的文件名或路径里要含番号（如 ABP-984.mp4），脚本从刮削请求的
+#    query/path 里识别番号；识别不到的条目原样放行。
+#
+# v2.13 修复要点（针对 100+ 部批量刮削报错）：
+#   · 全局请求节流闸门：所有 JavDB 请求相邻间隔 120~250ms 随机抖动，并发 4→2，
+#     不再瞬间并发轰炸触发 Cloudflare 限流；
+#   · 限流识别与退避：识别 429/403/503/挑战页，命中后全局冷却 6 秒，
+#     失败番号按轮退避重试（最多 2 轮），不再无间隔重试风暴；
+#   · 断点续刮：每个成功结果立即落盘，看门狗超时用已取结果先行替换，
+#     未完成的番号下次刮削只补缺口。
+#
+# 排查时在 LOON 脚本日志里搜 [JavDBScrape]；看到 rate-limited / retry round 即为限流退避生效。
+
+[Script]
+http-request ^https://scrape-sz\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/senplayer-javdb-scrape-v2.13.js, requires-body=true, timeout=5, tag=JavDBScrape-Req
+http-response ^https://scrape-sz\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/senplayer-javdb-scrape-v2.13.js, requires-body=true, timeout=120, tag=JavDBScrape-Resp
+http-request ^https://image\.tmdb\.org/t/p/[^/]+/javdb/ script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/senplayer-javdb-scrape-v2.13.js, timeout=5, tag=JavDBScrape-Img
+
+[MITM]
+hostname = scrape-sz.senmuse.com, image.tmdb.org
