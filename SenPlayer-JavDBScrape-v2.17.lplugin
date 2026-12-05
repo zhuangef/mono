@@ -1,21 +1,33 @@
-#!name=SenPlayer 番号刮削(JavDB) v2.19 账号风控自适应版
+#!name=SenPlayer 番号刮削(JavDB) v2.19.1 入口修复版
 #!desc=用 JavDB 数据替换 TMDB 匹配结果；v2.19 半速刮削、账号停用自动降级为无 Cookie 模式、Cookie 自动捕获带手动开关（默认关闭）、分类标签合并为单组。非番号影片放行。
 #!author=Muse
 #!icon=https://raw.githubusercontent.com/Loon0x00/loon/main/icon.png
 #!homepage=https://nsloon.app
 
 # ==================== 安装前必读 ====================
+# 0. ★ v2.19.1 入口修复（重要）：
+#    旧地址 https://javdb-cookie.local/status 在 iPhone/iPad 的 Safari 上打不开，
+#    提示「Safari 打不开网页，因为服务器已停止响应」。原因：.local 是 iOS 保留的
+#    Bonjour/mDNS 域名，Safari 会绕过 LOON 代理去连一台不存在的主机，
+#    拦截规则根本收不到请求。已改用真实 JavDB 域名下的专用路径：
+#       https://javdb582.com/javdb-cookie/status
+#    该域名已在 [MITM] hostname 内、已被现有 javdb*.com 规则覆盖，
+#    LOON 在请求阶段直接返回状态页，不会真的访问网站、不消耗刮削配额。
+#    ★ [Script] 与 [MITM] 规则段完全没改，不需要重新导入插件、不需要换 URL；
+#      只需在 LOON 里「更新插件」刷新脚本缓存。
+#    若 javdb582.com 打不开，把链接里的域名换成 javdb.com 即可（同样已 MITM）。
+#
 # 1. 把同名 JS 上传到仓库即可（本插件五处 script-path 指向的地址不变），
 #    在 LOON 里「更新插件」刷新远程脚本缓存。★ 本文件规则段从 v2.17 起
 #    从未改动，不需要重新导入插件、不需要换 URL、不需要改文件名。
 # 2. ★ Cookie 捕获开关（v2.19 起默认【关闭】）：
 #    默认状态下浏览 JavDB 网页，脚本完全旁路（不读请求头、不写盘、不通知）。
 #    需要捕获登录态时，Safari 打开下面这个地址打开开关：
-#       https://javdb-cookie.local/status?capture=on
+#       https://javdb582.com/javdb-cookie/status?capture=on
 #    然后在 Safari 登录 JavDB（建议勾选「記住我」），随便打开任一页面，
 #    插件会自动捕获并弹出 LOON 通知。捕获完成后关回去：
-#       https://javdb-cookie.local/status?capture=off
-#    查看状态/操作入口：https://javdb-cookie.local/status
+#       https://javdb582.com/javdb-cookie/status?capture=off
+#    查看状态/操作入口：https://javdb582.com/javdb-cookie/status
 #    （已保存的 Cookie 不受开关影响，刮削照常回带。）
 # 3. ★ 账号被临时停用（「浏览速度远超正常用户 / 异常采集」）：
 #    脚本会自动停止回带登录 Cookie，降级为匿名模式并继续半速刮削，
