@@ -1,4 +1,4 @@
-// senplayer-javdb-scrape.js v3.1.0 — LOON 脚本（http-request + http-response 共用）
+// senplayer-javdb-scrape.js v3.2.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server 的 JSON API（不再抓取 JavDB 网页，无 Cookie / 限流 / 封号问题）。
 //   后端：https://metatube-server.hf.space（公开免费、无 Token；见 MT_SERVER 可改自建）。
@@ -7,10 +7,11 @@
 //         -> /v1/actors/search?q=<演员名> 补演员头像（Gfriends 源）
 //         -> 组装成 SenPlayer 的 TMDB 实体结构替换进 match/batch 响应。
 //   演员头像与封面均走本地回图（handleImage），revision 31 / 图片后缀 -v311。
-//   v3.1.0：清理换源后遗留的 JavDB 抓取/解析/风控/Cookie/降级代码与旧版本注释；
-//           标题统一加番号前缀；新增演员头像。lplugin 规则段与全部入口 URL 未改。
-//
-// 高级配置见《v3.0-使用说明.md》（后端、自建、优先级等）。
+//   v3.2.0：缓存由「一个大 JSON 对象」改为「按番号分片」——根治刮到上千部时
+//           反复序列化/反序列化超大缓存导致 LOON 内存溢出自动重启的问题。
+//           标题加番号前缀、演员头像、清理旧版 JavDB 遗留代码均延续 v3.1.0。
+//   实体结构未变（revision 31 / -v311），已刮好的媒体库无需刷新。
+//   详见《v3.0-使用说明.md》（后端、自建、优先级、缓存机制）。
 
 // ==================== 用户配置区（一般无需改动） ====================
 // 公开免费后端；若不稳定可换自建 MetaTube Server（如 https://xxx.koyeb.app）。
@@ -27,8 +28,14 @@ const GAP_JITTER_MS = 300;
 // ==================================================================
 
 const REQ_KEY = 'senplayer_javdb_req_v2';                 // 番号暂存（沿用旧键兼容）
-const CACHE_KEY = 'senplayer_metatube_cache_v10';         // v3.1: 换 v10 以重建带演员头像的缓存
-const ACTOR_CACHE_KEY = 'senplayer_metatube_actor_v1';    // v3.1: 演员头像 URL 缓存（按演员名）
+// v3.2: 缓存分片。每部影片/每位演员各自一个 key，避免把上千部塞进一个大对象。
+// $persistentStore 的单个 value 有大小上限，大对象写盘会失败并导致反复 parse，是 OOM 主因。
+const CACHE_PREFIX = 'smt_v11_';                          // 影片缓存: smt_v11_<番号>
+const CACHE_INDEX_KEY = 'smt_v11_index';                  // 索引: 仅存番号字符串数组（很小）
+const ACTOR_PREFIX = 'smta_v11_';                         // 演员头像缓存: smta_v11_<演员名>
+const ACTOR_INDEX_KEY = 'smta_v11_index';                 // 演员索引: 演员名数组（很小）
+const OLD_CACHE_KEY = 'senplayer_metatube_cache_v10';     // 旧大对象缓存（一次性迁移后删除）
+const OLD_ACTOR_KEY = 'senplayer_metatube_actor_v1';
 const CACHE_TTL_MS = 30 * 24 * 3600 * 1000;
 const WATCHDOG_MS = 108000;
 const NEW_BASE = 'https://javdb582.com/javdb-cookie';     // 控制页入口（真实域名，Safari 可打开）
@@ -50,8 +57,63 @@ function storeRead(key) {
 function storeWrite(key, obj) {
   try { return $persistentStore.write(JSON.stringify(obj), key); } catch (e) { return false; }
 }
+// 删除 key：LOON 约定写空串即删除。注意不能走 storeWrite（它会 JSON.stringify('') 成 '""'）。
+function storeDelete(key) {
+  try { return $persistentStore.write('', key); } catch (e) { return false; }
+}
 function parseJSON(text) {
   try { return JSON.parse(text); } catch (e) { return null; }
+}
+
+// ============ v3.2 分片缓存层 ============
+// 每个番号/演员一个独立 key，读写只碰当前这一条，杜绝「整体序列化上千部」。
+function movieGet(code) {
+  const rec = storeRead(CACHE_PREFIX + code);
+  if (rec && rec.meta && Date.now() - (rec.ts || 0) < CACHE_TTL_MS) return rec.meta;
+  return null;
+}
+function movieSet(code, meta) {
+  storeWrite(CACHE_PREFIX + code, { ts: Date.now(), meta: meta });
+  const idx = storeRead(CACHE_INDEX_KEY) || [];
+  if (idx.indexOf(code) < 0) { idx.push(code); storeWrite(CACHE_INDEX_KEY, idx); }
+}
+function actorGet(name) {
+  const rec = storeRead(ACTOR_PREFIX + name);
+  if (rec && rec.url && Date.now() - (rec.ts || 0) < CACHE_TTL_MS) return rec.url;
+  return null;
+}
+function actorSet(name, url) {
+  storeWrite(ACTOR_PREFIX + name, { url: url, ts: Date.now() });
+  const idx = storeRead(ACTOR_INDEX_KEY) || [];
+  if (idx.indexOf(name) < 0) { idx.push(name); storeWrite(ACTOR_INDEX_KEY, idx); }
+}
+// 一次性迁移 v3.0/v3.1 的大对象缓存到分片（保留已刮结果，避免重新刮 1000 部）。
+function migrateOldCache() {
+  const MIG_KEY = 'smt_v11_migrated';
+  if (storeRead(MIG_KEY)) return;
+  const old = storeRead(OLD_CACHE_KEY);
+  if (old && typeof old === 'object') {
+    let n = 0;
+    try {
+      Object.keys(old).forEach(function (code) {
+        const rec = old[code];
+        if (rec && rec.meta) { movieSet(code, rec.meta); n++; }
+      });
+    } catch (e) {}
+    storeDelete(OLD_CACHE_KEY); // 清空旧大对象，释放空间
+    log('migrated ' + n + ' cached movies from old single-object cache');
+  }
+  const oldA = storeRead(OLD_ACTOR_KEY);
+  if (oldA && typeof oldA === 'object') {
+    try {
+      Object.keys(oldA).forEach(function (name) {
+        const rec = oldA[name];
+        if (rec && rec.url) actorSet(name, rec.url);
+      });
+    } catch (e) {}
+    storeDelete(OLD_ACTOR_KEY);
+  }
+  storeWrite(MIG_KEY, { ts: Date.now() });
 }
 
 // ---------- 番号识别（数字前缀不保留、数字补 3 位） ----------
@@ -215,13 +277,11 @@ function mapMovieInfo(m, code) {
 function fetchActorAvatars(actors, cb) {
   const result = {};
   if (!MT_ACTOR_AVATAR || !actors || !actors.length) return cb(result);
-  let cache = {};
-  try { cache = storeRead(ACTOR_CACHE_KEY) || {}; } catch (e) {}
   const pending = [];
   (actors || []).forEach(function (name) {
     if (!name) return;
-    const hit = cache[name];
-    if (hit && hit.url && Date.now() - (hit.ts || 0) < CACHE_TTL_MS) result[name] = hit.url;
+    const url = actorGet(name);
+    if (url) result[name] = url;
     else if (pending.indexOf(name) < 0) pending.push(name);
   });
   if (!pending.length) return cb(result);
@@ -229,7 +289,6 @@ function fetchActorAvatars(actors, cb) {
   const finish = function () {
     if (done) return;
     done = true;
-    try { storeWrite(ACTOR_CACHE_KEY, cache); } catch (e) {}
     cb(result);
   };
   pending.forEach(function (name) {
@@ -249,7 +308,7 @@ function fetchActorAvatars(actors, cb) {
         }
         if (pick) url = pick.images[0];
       }
-      if (url) { result[name] = url; cache[name] = { url: url, ts: Date.now() }; }
+      if (url) { result[name] = url; actorSet(name, url); }
       left--;
       if (left <= 0) finish();
     });
@@ -405,8 +464,9 @@ function handleImage() {
   const m = url.match(/\/javdb\/([A-Za-z0-9-]+?)(?:-([pa])(\d+)|-c)?-v\d+\.jpg/i);
   if (!m) return $done({});
   const code = normalizeCode(m[1]) || m[1].toUpperCase();
-  const cache = storeRead(CACHE_KEY) || {};
-  const hit = cache[code];
+  // v3.2: 只读当前这一部的分片，不再 parse 整个大缓存（上千部时每次会 OOM）。
+  const meta = movieGet(code);
+  const hit = meta ? { meta: meta } : null;
   let target = hit && hit.meta ? (hit.meta.posterThumb || hit.meta.cover) : null;
   if (hit && hit.meta && /-c-v\d+\.jpg/i.test(url)) target = hit.meta.cover || null;
   if (hit && hit.meta && m[2] === 'p') target = (hit.meta.previews || [])[parseInt(m[3], 10)] || null;
@@ -441,7 +501,9 @@ function handleRequest() {
   const codeItems = codeItemsFromRequest(req);
   if (codeItems.length) {
     const stash = storeRead(REQ_KEY) || {};
-    const byId = (stash && stash.byId && typeof stash.byId === 'object') ? stash.byId : {};
+    let byId = (stash && stash.byId && typeof stash.byId === 'object') ? stash.byId : {};
+    // v3.2: 过期(>5分钟)或过多(>80条)时丢弃旧暂存，避免失败批次残留累积成大对象
+    if (Date.now() - (stash.ts || 0) > 300000 || Object.keys(byId).length > 80) byId = {};
     codeItems.forEach(function (ci) { byId[ci.id] = ci; });
     storeWrite(REQ_KEY, { ts: Date.now(), byId: byId });
     log('request stash codes=' + codeItems.map(function (x) { return x.code; }).join(','));
@@ -463,7 +525,6 @@ function handleResponse() {
   }
   if (!codeItems.length) return $done({});
 
-  const cache = storeRead(CACHE_KEY) || {};
   const metas = {};
   const rawByCode = {};
   const toFetch = [];
@@ -472,8 +533,8 @@ function handleResponse() {
     rawByCode[ci.code] = ci.raw || ci.code;
     if (seen[ci.code]) return;
     seen[ci.code] = 1;
-    const hit = cache[ci.code];
-    if (hit && hit.meta && Date.now() - (hit.ts || 0) < CACHE_TTL_MS) metas[ci.code] = hit.meta;
+    const hit = movieGet(ci.code); // v3.2: 只读当前这一部的分片
+    if (hit) metas[ci.code] = hit;
     else toFetch.push(ci.code);
   });
 
@@ -534,7 +595,6 @@ function handleResponse() {
   const finishOnce = function () {
     if (doneFlag) return;
     doneFlag = true;
-    storeWrite(CACHE_KEY, cache);
     finish();
   };
   later(function () { log('watchdog finish'); finishOnce(); }, WATCHDOG_MS);
@@ -548,8 +608,7 @@ function handleResponse() {
       log('metatube ' + code + ' ' + status + (meta ? ' source=' + (meta.source || '?') + ' cover=' + (meta.cover ? 'yes' : 'no') + ' actors=' + meta.actors.length + ' avatars=' + Object.keys(meta.actorImages || {}).length : ''));
       if (meta) {
         metas[code] = meta;
-        cache[code] = { ts: Date.now(), meta: meta };
-        storeWrite(CACHE_KEY, cache);
+        movieSet(code, meta); // v3.2: 只写当前这一部的分片，不再整体序列化
       }
       if (finished >= fetchList.length) return finishOnce();
       pump();
@@ -564,9 +623,9 @@ function statusRow(k, v) {
          '</td><td style="padding:6px 10px;border:1px solid #ddd;word-break:break-all">' + v + '</td></tr>';
 }
 function handleStatus() {
-  const cache = storeRead(CACHE_KEY) || {};
-  const actorCache = storeRead(ACTOR_CACHE_KEY) || {};
-  const nCache = Object.keys(cache).length, nActor = Object.keys(actorCache).length;
+  const idx = storeRead(CACHE_INDEX_KEY) || [];
+  const actorIdx = storeRead(ACTOR_INDEX_KEY) || [];
+  const nCache = idx.length, nActor = actorIdx.length;
   const body = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<title>MetaTube 刮削状态</title></head><body style="font:15px -apple-system;padding:20px;line-height:1.7;max-width:680px">' +
     '<h2>MetaTube 刮削状态（v3.1.0）</h2>' +
@@ -589,10 +648,18 @@ function handleStatus() {
     headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }, body: body } });
 }
 function handleClearCache() {
-  storeWrite(CACHE_KEY, {});
-  storeWrite(ACTOR_CACHE_KEY, {});
-  storeWrite(REQ_KEY, {});
-  log('cache cleared (movie + actor + stash)');
+  // v3.2: 逐条删除分片（LOON 的 $persistentStore.write('', key) 用于删 key）
+  const idx = storeRead(CACHE_INDEX_KEY) || [];
+  idx.forEach(function (code) { try { $persistentStore.write('', CACHE_PREFIX + code); } catch (e) {} });
+  const actorIdx = storeRead(ACTOR_INDEX_KEY) || [];
+  actorIdx.forEach(function (name) { try { $persistentStore.write('', ACTOR_PREFIX + name); } catch (e) {} });
+  storeWrite(CACHE_INDEX_KEY, []);
+  storeWrite(ACTOR_INDEX_KEY, []);
+  storeDelete(OLD_CACHE_KEY);
+  storeDelete(OLD_ACTOR_KEY);
+  storeDelete(REQ_KEY);
+  storeDelete('smt_v11_migrated');
+  log('cache cleared (movie/actor shards + index + stash)');
   return $done({ response: { status: 200,
     headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
     body: '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"></head>' +
@@ -609,9 +676,11 @@ function handleSetStub() {
       '<p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>' } });
 }
 
-log('v3.1.0 loaded | backend=' + MT_SERVER + ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
+migrateOldCache(); // v3.2: 一次性把旧大对象缓存拆成分片，保留已刮的 1000 部结果
+
+log('v3.2.0 loaded | backend=' + MT_SERVER + ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
-    ' | cache=metatube-v10 | revision=31');
+    ' | cache=sharded-v11 | revision=31');
 
 // ============ 顶层分发 ============
 const reqUrl = String(($request && $request.url) || '');
