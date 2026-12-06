@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v3.3.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v3.4.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：https://metatube-server.hf.space（公开免费、无 Token；MT_SERVER 可改自建）。
@@ -9,6 +9,8 @@
 //   封面与演员头像走本地回图（handleImage），带长期 immutable 缓存头，由 SenPlayer 落盘。
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
+//   v3.4.0：每批番号由串行改为并发(MT_CONCURRENCY=5)，请求间隔 400~700ms 降到 150~300ms，
+//           网络等待重叠，大幅缩短批量刮削耗时；全局节流仍错开请求时隙，不会打爆后端。
 //   配置与自建后端见《v3.0-使用说明.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -20,9 +22,14 @@ const MT_FALLBACK = true;             // true=跨源搜索（沿用服务端优�
 const MT_PROVIDER = '';               // 留空=服务端默认优先级；指定如 FANZA 则只查该源
 const MT_ACTOR_AVATAR = true;         // 是否获取演员头像（关掉可省去演员查询请求）
 const MT_TIMEOUT_MS = 20000;          // 单次 API 超时（外层看门狗再兜一层）
-// 相邻 MetaTube 请求间隔（防公开后端限流）。想更快调小、更稳调大。
-const MIN_GAP_MS = 400;
-const GAP_JITTER_MS = 300;
+// ---- 速度配置 ----
+// 每批番号的并发数：多个番号同时请求，让网络等待(约 1.8s/次)重叠，而不是一个接一个。
+//   实测公开后端并发 20 请求均无 429，故默认 5 很安全。想更稳调小(1=串行)，想更快调大(≤10)。
+const MT_CONCURRENCY = 5;
+// 相邻 MetaTube 请求间隔下限/抖动（防后端限流）。全局节流会把请求按此错开，不因并发打爆后端。
+//   默认 150~300ms（原 400~700ms）；若后端偶发 429/503，调大这两个值。
+const MIN_GAP_MS = 150;
+const GAP_JITTER_MS = 150;
 // ==================================================================
 
 const REQ_KEY = 'senplayer_javdb_req_v2';                 // 番号暂存
@@ -609,9 +616,11 @@ function handleResponse() {
     finish();
   };
   later(function () { log('watchdog finish'); finishOnce(); }, WATCHDOG_MS);
-  const pump = function () {
+  // 并发 worker 池：MT_CONCURRENCY 个 worker 各领一个番号，让网络等待重叠。
+  // 全局节流 getJSON 仍按 MIN_GAP_MS 把每个请求排到不同时隙，故并发不会瞬间打爆后端。
+  const worker = function () {
     if (doneFlag) return;
-    if (next >= fetchList.length) return finishOnce();
+    if (next >= fetchList.length) return;
     const code = fetchList[next++];
     fetchMetaTube(code, rawByCode[code], function (meta, status) {
       if (doneFlag) return;
@@ -622,10 +631,12 @@ function handleResponse() {
         movieSet(code, meta);
       }
       if (finished >= fetchList.length) return finishOnce();
-      pump();
+      worker(); // 继续领下一个番号
     });
   };
-  pump();
+  const nWorkers = Math.min(MT_CONCURRENCY, fetchList.length);
+  log('concurrency start workers=' + nWorkers + ' codes=' + fetchList.length);
+  for (let i = 0; i < nWorkers; i++) worker();
 }
 
 // ============ 控制页（由 LOON 直接返回，Safari 可打开） ============
@@ -680,8 +691,9 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.3.0 loaded | backend=' + MT_SERVER + ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
+log('v3.4.0 loaded | backend=' + MT_SERVER + ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
+    ' | concurrency=' + MT_CONCURRENCY + ' gap=' + MIN_GAP_MS + '~' + (MIN_GAP_MS + GAP_JITTER_MS) + 'ms' +
     ' | cache=sharded-v11 | revision=31 | image=immutable-1y');
 
 // ============ 顶层分发 ============
