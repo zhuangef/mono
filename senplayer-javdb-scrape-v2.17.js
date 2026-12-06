@@ -1,4 +1,4 @@
-// senplayer-javdb-scrape.js v3.2.0 — LOON 脚本（http-request + http-response 共用）
+// senplayer-javdb-scrape.js v3.3.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server 的 JSON API（不再抓取 JavDB 网页，无 Cookie / 限流 / 封号问题）。
 //   后端：https://metatube-server.hf.space（公开免费、无 Token；见 MT_SERVER 可改自建）。
@@ -7,10 +7,11 @@
 //         -> /v1/actors/search?q=<演员名> 补演员头像（Gfriends 源）
 //         -> 组装成 SenPlayer 的 TMDB 实体结构替换进 match/batch 响应。
 //   演员头像与封面均走本地回图（handleImage），revision 31 / 图片后缀 -v311。
-//   v3.2.0：缓存由「一个大 JSON 对象」改为「按番号分片」——根治刮到上千部时
-//           反复序列化/反序列化超大缓存导致 LOON 内存溢出自动重启的问题。
-//           标题加番号前缀、演员头像、清理旧版 JavDB 遗留代码均延续 v3.1.0。
-//   实体结构未变（revision 31 / -v311），已刮好的媒体库无需刷新。
+//   v3.3.0：回图改为「不检查 TTL + 长期 immutable 缓存头」——电影分片只要存在即可回图，
+//           且回图响应带 Cache-Control: public,max-age=1年,immutable，让 SenPlayer 把图落盘；
+//           落盘后浏览不再请求 LOON，只有 SenPlayer 清掉自己的图片缓存才重新走回图。
+//           v3.2 的按番号分片（根治上千部 OOM）、番号标题、演员头像均延续。
+//   实体结构未变（revision 31 / -v311），已刮好的媒体库无需刷新、图片无需重新拉取。
 //   详见《v3.0-使用说明.md》（后端、自建、优先级、缓存机制）。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -71,6 +72,13 @@ function movieGet(code) {
   const rec = storeRead(CACHE_PREFIX + code);
   if (rec && rec.meta && Date.now() - (rec.ts || 0) < CACHE_TTL_MS) return rec.meta;
   return null;
+}
+// v3.3: 回图专用——只要有分片缓存就返回，不检查 30 天 TTL。
+// 原因：图片落盘在 SenPlayer 后一般不再回图；万一 SenPlayer 清了图片缓存而此时分片已过 30 天，
+// 若仍按 TTL 判定会回图失败（图变空）。图片 URL 稳定，过期也该能回图。
+function movieGetForImage(code) {
+  const rec = storeRead(CACHE_PREFIX + code);
+  return (rec && rec.meta) ? rec.meta : null;
 }
 function movieSet(code, meta) {
   storeWrite(CACHE_PREFIX + code, { ts: Date.now(), meta: meta });
@@ -464,8 +472,8 @@ function handleImage() {
   const m = url.match(/\/javdb\/([A-Za-z0-9-]+?)(?:-([pa])(\d+)|-c)?-v\d+\.jpg/i);
   if (!m) return $done({});
   const code = normalizeCode(m[1]) || m[1].toUpperCase();
-  // v3.2: 只读当前这一部的分片，不再 parse 整个大缓存（上千部时每次会 OOM）。
-  const meta = movieGet(code);
+  // v3.3: 只读当前这一部的分片 + 不检查 TTL（分片在就能回图，见 movieGetForImage）。
+  const meta = movieGetForImage(code);
   const hit = meta ? { meta: meta } : null;
   let target = hit && hit.meta ? (hit.meta.posterThumb || hit.meta.cover) : null;
   if (hit && hit.meta && /-c-v\d+\.jpg/i.test(url)) target = hit.meta.cover || null;
@@ -483,7 +491,14 @@ function handleImage() {
       $httpClient.get({ url: u, 'binary-mode': true }, function (err, resp, data) {
         if (!err && resp && resp.status === 200 && data && data.length) {
           log('image bytes ' + code + ' ' + data.length);
-          return $done({ response: { status: 200, headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store' }, body: data } });
+          // v3.3: 由 no-store 改为长期 immutable 缓存——让 SenPlayer 把图缓存/落盘到本地，
+          // 之后浏览不再请求 LOON；只有 SenPlayer 清掉自身图片缓存才重新触发回图。
+          const headers = {
+            'Content-Type': 'image/jpeg',
+            'Cache-Control': 'public, max-age=31536000, immutable',
+            'Expires': new Date(Date.now() + 31536000 * 1000).toUTCString()
+          };
+          return $done({ response: { status: 200, headers: headers, body: data } });
         }
         if (fallback && u !== fallback) return serve(fallback);
         log('image fetch failed ' + code);
@@ -678,9 +693,9 @@ function handleSetStub() {
 
 migrateOldCache(); // v3.2: 一次性把旧大对象缓存拆成分片，保留已刮的 1000 部结果
 
-log('v3.2.0 loaded | backend=' + MT_SERVER + ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
+log('v3.3.0 loaded | backend=' + MT_SERVER + ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
-    ' | cache=sharded-v11 | revision=31');
+    ' | cache=sharded-v11 | revision=31 | image=immutable-1y');
 
 // ============ 顶层分发 ============
 const reqUrl = String(($request && $request.url) || '');
