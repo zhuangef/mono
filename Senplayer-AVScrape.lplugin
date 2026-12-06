@@ -1,4 +1,4 @@
-#!name=Senplayer-AVScrape v3.3.0 (MetaTube源)
+#!name=Senplayer-AVScrape v3.4.0 (MetaTube源)
 #!desc=用 MetaTube Server API 替换 TMDB 匹配结果；沿用服务端源优先级；标题带番号、演员头像走 Gfriends；图片落盘 SenPlayer。
 #!author=Muse
 #!icon=https://raw.githubusercontent.com/Loon0x00/loon/main/icon.png
