@@ -1,5 +1,5 @@
-#!name=Senplayer-AVScrape v3.7.2 (MetaTube源)
-#!desc=用 MetaTube Server API 替换 TMDB 匹配结果；番号精确过滤、竖版海报修正、javbus 防盗链图自动换源；DeepL 翻译标题/简介/类别（演员、导演名保留日文）；图片落盘 SenPlayer。
+#!name=Senplayer-AVScrape v3.7.3 (MetaTube源)
+#!desc=用 MetaTube Server API 替换 TMDB 匹配结果；番号精确过滤、竖版海报修正、javbus 防盗链图自动换源；翻译默认关闭不上传任何文本（全部保留日文原文）；图片落盘 SenPlayer。
 #!author=Muse
 #!icon=https://raw.githubusercontent.com/Loon0x00/loon/main/icon.png
 #!homepage=https://javdb.com/javdb-cookie/status
