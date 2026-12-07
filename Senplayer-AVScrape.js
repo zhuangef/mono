@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v3.7.2 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v3.7.3 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -19,6 +19,9 @@
 //           DMM thumb 横版 pl.jpg 转竖版 ps.jpg；javbus.com 图片 403 时从候选源借 DMM 图；
 //           演职人员栏演员名保留日文原文（不翻译）。
 //   v3.7.2：演职人员栏导演名也保留日文原文（与演员栏一致，不翻译）；简介里的导演仍用译文。
+//   v3.7.3：默认关闭 DeepL 翻译（DEEPL_ENABLED=false），不向任何第三方上传文本、清空明文 key；
+//           即使旧缓存里已有译文也不再显示，标题/简介/类别全部保留日文原文。
+//           如需重新开启：把 DEEPL_ENABLED 改回 true 并填入自己的 DEEPL_KEY。
 //   配置与自建后端见《v3.0-使用说明.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -43,13 +46,15 @@ const MT_CONCURRENCY = 5;
 //   默认 150~300ms（原 400~700ms）；若后端偶发 429/503，调大这两个值。
 const MIN_GAP_MS = 150;
 const GAP_JITTER_MS = 150;
-// ---- DeepL 翻译（v3.7） ----
-// 把 MetaTube 返回的日文 标题 / 简介里的片商·系列·导演·演员 / 类别标签 翻成简体中文。
+// ---- DeepL 翻译（v3.7，v3.7.3 起默认关闭） ----
+// 默认关闭：不向任何第三方上传文本，标题/简介/类别全部保留日文原文。
+// 如需开启：把 DEEPL_ENABLED 改回 true，并在 DEEPL_KEY 填入你自己的 key（不要提交到公开仓库）。
+// - 把 MetaTube 返回的日文 标题 / 简介里的片商·系列·导演·演员 / 类别标签 翻成简体中文。
 // - 免费 API key 以 :fx 结尾，端点必须用 api-free.deepl.com；付费 key 把 DEEPL_API 改成 api.deepl.com。
 // - 强制 source_lang=JA：实测自动检测会把「虎山円光」这类日文人名误判成中文而不翻译。
 // - 翻译结果按番号分片缓存（meta._i18n），同一部片只翻译一次；失败自动保留原文，不阻断刮削。
-const DEEPL_ENABLED = true;
-const DEEPL_KEY = '3ab50e47-f9b5-4d33-ac5b-1705b7c6dd14:fx';
+const DEEPL_ENABLED = false;
+const DEEPL_KEY = '';  // 已清空：如重新开启请填入自己的 key
 const DEEPL_API = 'https://api-free.deepl.com/v2/translate';
 const DEEPL_TARGET = 'ZH-HANS';       // ZH-HANS=简体 / ZH-HANT=繁体 / ZH=不区分
 const DEEPL_SOURCE = 'JA';            // 留空 '' 则自动检测（不推荐，日文人名会误判）
@@ -689,7 +694,8 @@ function buildEntity(meta, item) {
     ratings.push({ source: 'metatube', label: (meta.source || 'MetaTube'), value: voteAverage, score: Math.round(voteAverage * 10), votes: meta.ratingCount || 0, scale: 10 });
   }
   // v3.7：优先用 DeepL 译文（meta._i18n[<target>]），未翻译/失败时回退原文。
-  const tr = (meta._i18n && meta._i18n[DEEPL_TARGET]) || null;
+  // v3.7.3：翻译关闭时忽略旧缓存里的译文，始终用日文原文（不显示、也不上传）。
+  const tr = DEEPL_ENABLED ? ((meta._i18n && meta._i18n[DEEPL_TARGET]) || null) : null;
   const tv = function (key, idx, fallback) {
     if (!tr) return fallback;
     if (idx == null) return (tr[key] != null && tr[key] !== '') ? tr[key] : fallback;
@@ -1024,7 +1030,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.7.2 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v3.7.3 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
