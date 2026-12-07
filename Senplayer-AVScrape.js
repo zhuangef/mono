@@ -83,7 +83,7 @@ let _lastDeeplAt = 0;
 let _deeplDisabled = false;   // 配额超限 / 鉴权失败时本次运行内不再重试
 
 function log() {
-  console.log('[JavDBScrape] ' + Array.prototype.slice.call(arguments).join(' '));
+  console.log('[AVScrape] ' + Array.prototype.slice.call(arguments).join(' '));
 }
 function later(fn, ms) {
   if (ms > 0 && typeof setTimeout === 'function') return setTimeout(fn, ms);
