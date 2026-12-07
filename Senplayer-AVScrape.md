@@ -252,7 +252,7 @@ const DEEPL_CONCURRENCY = 3;         // 同时发出的 DeepL 请求数
 
 1. 用 `Senplayer-AVScrape.lplugin` 重新导入插件（因文件名与状态页域名变更），脚本为同名 `Senplayer-AVScrape.js`。
 2. LOON 里「更新插件」，随便刮一个文件夹。
-3. 日志搜 `[JavDBScrape]` 应看到：
+3. 日志搜 `[AVScrape]` 应看到：
    ```
    v3.7.3 loaded | backends=2 [#1OK:...cloady.io | #2OK:...onrender.com] | provider=DEFAULT | fallback=ON | actorAvatar=ON | deepl=OFF | concurrency=5 gap=150~300ms | cache=sharded-v11 | revision=31 | image=immutable-1y
    match/batch HIT | node=scrape-xxx.senmuse.com | stage=response
