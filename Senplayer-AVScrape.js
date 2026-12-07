@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v3.7.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v3.7.1 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -15,6 +15,9 @@
 //   v3.6.0：主源详情缺预览图时（如 FANZA 的 ABP-984），从搜索结果其他候选源借预览图/封面补全。
 //   v3.7.0：DeepL API 把标题/简介(片商·系列·导演·演员)/类别标签翻成简体中文并缓存；
 //           简介去掉番号前缀；类别标签(• 分隔)再复制一份追加到标题后面。
+//   v3.7.1：fallback 搜索结果按番号精确过滤（避免 fuzzy 结果选错片/借错图）；
+//           DMM thumb 横版 pl.jpg 转竖版 ps.jpg；javbus.com 图片 403 时从候选源借 DMM 图；
+//           演职人员栏演员名保留日文原文（不翻译）。
 //   配置与自建后端见《v3.0-使用说明.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -471,6 +474,20 @@ function getActorJSON(path, cb) {
   doRequest(path, cb, 3000);
 }
 
+// ---------- 图片可用性/竖版海报修正（v3.7.1） ----------
+// javbus.com 图片有防盗链：实测 /pics/cover/*_b.jpg 与 /pics/thumb/*.jpg 直接 GET 均 403，
+// LOON 回图拿不到、SenPlayer 直连也加载不了，故视为不可用，改从候选源借 DMM 图。
+function isBlockedImage(url) {
+  return !!url && /javbus\.com/i.test(String(url));
+}
+// DMM 的 *pl.jpg 是横版封面，*ps.jpg 才是竖版海报。
+// FANZA 详情接口常把 thumb_url 也给成 pl.jpg（搜索结果里却是 ps.jpg），导致海报位显示横图。
+function dmmPortrait(url) {
+  const s = String(url || '');
+  if (/pics\.dmm\.co\.jp/i.test(s) && /pl\.jpg/i.test(s)) return s.replace(/pl\.jpg/i, 'ps.jpg');
+  return s;
+}
+
 // MetaTube MovieInfo -> 脚本内部 meta（字段与 buildEntity 对齐）
 function mapMovieInfo(m, code) {
   const pick = function (arr) {
@@ -498,7 +515,7 @@ function mapMovieInfo(m, code) {
     director: String(m.director || '').trim(),
     cover: cover,
     posterThumb: thumb,                  // 竖图优先（DMM ps 图）
-    previews: pick(m.preview_images),
+    previews: pick(m.preview_images).filter(function (u) { return !isBlockedImage(u); }),
     actorImages: {},                     // 由 fetchActorAvatars 补全（/v1/actors/search）
     slug: String(m.provider || '') + '/' + String(m.id || ''),
     detailUrl: String(m.homepage || ''),
@@ -567,10 +584,20 @@ function fetchMetaTube(code, raw, cb) {
         log('metatube search failed status=' + status + ' term=' + term + ' ' + code);
         return doSearch(idx + 1);
       }
-      const list = Array.isArray(obj.data) ? obj.data : (obj.data && Array.isArray(obj.data.results) ? obj.data.results : []);
+      let list = Array.isArray(obj.data) ? obj.data : (obj.data && Array.isArray(obj.data.results) ? obj.data.results : []);
       if (!list.length) {
         log('metatube search empty ' + code + ' term=' + term);
         return doSearch(idx + 1);
+      }
+      // v3.7.1：fallback=true 会把数据库中「模糊命中」的其他番号也带回来
+      //（实测查 BBI-174 会混入 ENDX-56x / NPS-4xx）。只保留番号精确匹配的项：
+      // 既避免取错主源，也避免补预览图时从无关影片借图。没有精确项时保留原列表兜底。
+      const exact = list.filter(function (x) { return x && normalizeCode(x.number) === code; });
+      if (exact.length) {
+        if (exact.length < list.length) log('search filtered ' + code + ' exact=' + exact.length + '/' + list.length);
+        list = exact;
+      } else {
+        log('search no exact number ' + code + ' -> keep ' + list.length + ' fuzzy result(s)');
       }
       // 沿用服务端返回顺序（MetaTube 前端同样取 FirstOrDefault）
       const first = list[0];
@@ -583,7 +610,12 @@ function fetchMetaTube(code, raw, cb) {
         if (!meta.title || !meta.code) return cb(null, 'failed');
         if (!meta.cover && first.cover_url) meta.cover = first.cover_url;
         if (!meta.posterThumb && first.thumb_url) meta.posterThumb = first.thumb_url;
-        // 主源缺预览图时，从搜索结果的其他候选源借（如 ABP-984：FANZA 无预览图，JavBus/JAV321 有 13 张）。
+        // v3.7.1：FANZA 详情把 thumb_url 给成横版 pl.jpg，转成竖版 ps.jpg 才有海报缩略图。
+        meta.posterThumb = dmmPortrait(meta.posterThumb);
+        // v3.7.1：javbus.com 图片 403，置空后由下面的候选源补图（借 DMM 的图）。
+        if (isBlockedImage(meta.cover)) { log('drop blocked cover ' + code + ' ' + meta.cover); meta.cover = ''; }
+        if (isBlockedImage(meta.posterThumb)) { log('drop blocked thumb ' + code + ' ' + meta.posterThumb); meta.posterThumb = ''; }
+        // 主源缺预览图时，从搜索结果的其他候选源借（如 ABP-984：FANZA 无预览图，MGS/JAV321 有 13 张）。
         // 只借图片，不动主源的标题/简介/演员；最多查 2 个候选，失败静默跳过，不拖慢主流程。
         const fillPreviews = function (done) {
           const needPreview = !meta.previews || !meta.previews.length;
@@ -606,11 +638,17 @@ function fetchMetaTube(code, raw, cb) {
               if (cs === 200 && co && co.data) {
                 const cm = co.data;
                 if ((!meta.previews || !meta.previews.length) && cm.preview_images && cm.preview_images.length) {
-                  meta.previews = pickStrings(cm.preview_images);
-                  log('preview filled from ' + c.provider + '/' + c.id + ' n=' + meta.previews.length + ' | ' + code);
+                  const usable = pickStrings(cm.preview_images).filter(function (u) { return !isBlockedImage(u); });
+                  if (usable.length) {
+                    meta.previews = usable;
+                    log('preview filled from ' + c.provider + '/' + c.id + ' n=' + meta.previews.length + ' | ' + code);
+                  }
                 }
-                if (!meta.cover && cm.cover_url) { meta.cover = cm.cover_url; log('cover filled from ' + c.provider + ' | ' + code); }
-                if (!meta.posterThumb && (cm.thumb_url || cm.cover_url)) meta.posterThumb = cm.thumb_url || cm.cover_url;
+                if (!meta.cover && cm.cover_url && !isBlockedImage(cm.cover_url)) { meta.cover = cm.cover_url; log('cover filled from ' + c.provider + ' | ' + code); }
+                if (!meta.posterThumb && (cm.thumb_url || cm.cover_url)) {
+                  const candThumb = dmmPortrait(cm.thumb_url || cm.cover_url);
+                  if (!isBlockedImage(candThumb)) meta.posterThumb = candThumb;
+                }
               }
               if (--left <= 0) finish();
             });
@@ -717,7 +755,8 @@ function buildEntity(meta, item) {
     const img = meta.actorImages && meta.actorImages[name]
       ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v311.jpg', 'w185'] }
       : null;
-    return { id: String(900000000 + hashNum(name, 90000000)), name: tv('actors', i, name), character: '', image: img, order: i };
+    // v3.7.1：演职人员栏保留演员原名（日文），不做 DeepL 翻译；简介里的演员仍用译文。
+    return { id: String(900000000 + hashNum(name, 90000000)), name: name, character: '', image: img, order: i };
   });
   const crew = director
     ? [{ id: String(900000000 + hashNum(meta.director, 90000000)), name: director, job: 'Director', department: 'Directing', image: null }]
@@ -752,7 +791,10 @@ function handleImage() {
   // 只读当前这一部的分片，且不检查 TTL（分片在就能回图，见 movieGetForImage）。
   const meta = movieGetForImage(code);
   const hit = meta ? { meta: meta } : null;
+  const isPoster = !m[2] && !/-c-v\d+\.jpg/i.test(url);
   let target = hit && hit.meta ? (hit.meta.posterThumb || hit.meta.cover) : null;
+  // 老缓存里的 pl.jpg 横图也在这里转竖版，无需重刮即可显示竖版海报。
+  if (isPoster && target) target = dmmPortrait(target);
   if (hit && hit.meta && /-c-v\d+\.jpg/i.test(url)) target = hit.meta.cover || null;
   if (hit && hit.meta && m[2] === 'p') target = (hit.meta.previews || [])[parseInt(m[3], 10)] || null;
   if (hit && hit.meta && m[2] === 'a') {
@@ -761,8 +803,12 @@ function handleImage() {
   }
   if (target) {
     const cover = target;
-    const isPoster = !m[2] && !/-c-v\d+\.jpg/i.test(url);
-    const fallback = isPoster && hit && hit.meta && hit.meta.cover && hit.meta.cover !== cover ? hit.meta.cover : null;
+    let fallback = isPoster && hit && hit.meta && hit.meta.cover && hit.meta.cover !== cover ? hit.meta.cover : null;
+    // 老缓存里若海报仍是 javbus 403 图，兜底改用预览图（DMM jp 图），不再 302 出空图。
+    if (isPoster && isBlockedImage(cover) && hit && hit.meta) {
+      const pv = (hit.meta.previews || []).filter(function (u) { return !isBlockedImage(u); });
+      if (pv.length && pv[0] !== cover) fallback = pv[0];
+    }
     log('image serve ' + code + (m[2] === 'a' ? ' actor' : ''));
     const serve = function (u) {
       $httpClient.get({ url: u, 'binary-mode': true }, function (err, resp, data) {
@@ -976,7 +1022,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.7.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v3.7.1 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
