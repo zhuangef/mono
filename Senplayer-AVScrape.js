@@ -1,7 +1,7 @@
-// Senplayer-AVScrape.js v3.4.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v3.5.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
-//   后端：https://metatube-server.hf.space（公开免费、无 Token；MT_SERVER 可改自建）。
+//   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
 //   流程：/v1/movies/search?q=<番号>&fallback=true 取服务端排序首个结果（沿用服务端优先级）
 //         -> /v1/movies/<provider>/<id>?lazy=false 补全详情
 //         -> /v1/actors/search?q=<演员名> 补演员头像（Gfriends 源）
@@ -11,17 +11,23 @@
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   v3.4.0：每批番号由串行改为并发(MT_CONCURRENCY=5)，请求间隔 400~700ms 降到 150~300ms，
 //           网络等待重叠，大幅缩短批量刮削耗时；全局节流仍错开请求时隙，不会打爆后端。
+//   v3.5.0：改用两个自建后端 + 自动故障切换（首个失败即换下一个，故障后端冷却 10 分钟）。
 //   配置与自建后端见《v3.0-使用说明.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
-// 公开免费后端；若不稳定可换自建 MetaTube Server（如 https://xxx.koyeb.app）。
-// curl <server>/v1/providers 可查看该后端启用的源。
-const MT_SERVER = 'https://metatube-server.hf.space';
-const MT_TOKEN = '';                  // 公开后端留空；自建后端若设了 TOKEN 就填这里
+// 后端列表：按顺序使用，第一个连不上/报错时自动切换到下一个（请求级重试 + 记住故障）。
+//   每项 { server, token }；公开后端 token 留空，自建后端填 Bearer Token。
+//   可继续往后追加更多后端。curl <server>/v1/providers 查看该后端启用的源。
+const MT_SERVERS = [
+  { server: 'https://metatube-server-r2w52yin-zhuangef.cloady.io', token: '9q6VqH6L5K0kB0K6P3sH0N0M7pQ1R2P3fV8V5R0pC0vU6rR4vF7mK2iA8hL0lC7jO5yU3tU0vU4oZ2hB6uH6pH8iM4wH2dB2' },
+  { server: 'https://metatube-server-xz3h.onrender.com', token: '9245144819af6ddfb686c531e2a71cf8' }
+];
 const MT_FALLBACK = true;             // true=跨源搜索（沿用服务端优先级）；false=仅指定源
 const MT_PROVIDER = '';               // 留空=服务端默认优先级；指定如 FANZA 则只查该源
 const MT_ACTOR_AVATAR = true;         // 是否获取演员头像（关掉可省去演员查询请求）
-const MT_TIMEOUT_MS = 20000;          // 单次 API 超时（外层看门狗再兜一层）
+const MT_TIMEOUT_MS = 25000;          // 单次 API 超时（自建后端冷启动较慢，放宽到 25s）
+const BACKEND_FAIL_COOLDOWN_MS = 10 * 60 * 1000; // 故障后端冷却 10 分钟后才重试（render 冷启动需几十秒）
+const BACKEND_STATE_KEY = 'smt_backend_state_v1';  // 后端健康状态（持久化，跨脚本执行）
 // ---- 速度配置 ----
 // 每批番号的并发数：多个番号同时请求，让网络等待(约 1.8s/次)重叠，而不是一个接一个。
 //   实测公开后端并发 20 请求均无 429，故默认 5 很安全。想更稳调小(1=串行)，想更快调大(≤10)。
@@ -67,6 +73,46 @@ function storeDelete(key) {
 }
 function parseJSON(text) {
   try { return JSON.parse(text); } catch (e) { return null; }
+}
+
+// ============ 后端故障切换 ============
+// 状态存 $persistentStore，跨脚本执行记住哪个后端挂了、冷却到什么时候。
+// 结构: { <server>: { failUntil: <ms> } } ；未记录或已过冷却期 => 视为可用。
+function backendState() {
+  const st = storeRead(BACKEND_STATE_KEY);
+  return (st && typeof st === 'object') ? st : {};
+}
+function backendAvailable(cfg, st, now) {
+  const rec = st[cfg.server];
+  return !(rec && rec.failUntil && now < rec.failUntil);
+}
+// 返回按优先级排序的可用后端数组；全部冷却中时按「最早可重试」排序兜底。
+function availableBackends() {
+  const st = backendState(), now = Date.now();
+  const ok = [], cooling = [];
+  MT_SERVERS.forEach(function (cfg) {
+    if (backendAvailable(cfg, st, now)) ok.push(cfg);
+    else cooling.push({ cfg: cfg, until: (st[cfg.server] || {}).failUntil || 0 });
+  });
+  if (ok.length) return ok;
+  cooling.sort(function (a, b) { return a.until - b.until; });
+  return cooling.map(function (x) { return x.cfg; }); // 全挂时也逐个试一遍
+}
+function markBackendFail(server) {
+  const st = backendState();
+  st[server] = { failUntil: Date.now() + BACKEND_FAIL_COOLDOWN_MS };
+  storeWrite(BACKEND_STATE_KEY, st);
+  log('backend FAILED -> cooldown ' + Math.round(BACKEND_FAIL_COOLDOWN_MS / 60000) + 'min | ' + server);
+}
+function markBackendOK(server) {
+  const st = backendState();
+  if (st[server]) { delete st[server]; storeWrite(BACKEND_STATE_KEY, st); log('backend RECOVERED | ' + server); }
+}
+function backendLabel() {
+  const st = backendState(), now = Date.now();
+  return MT_SERVERS.map(function (c, i) {
+    return '#' + (i + 1) + (backendAvailable(c, st, now) ? 'OK' : 'COOLING') + ':' + c.server.replace(/^https?:\/\//, '').slice(0, 28);
+  }).join(' | ');
 }
 
 // ============ 分片缓存层 ============
@@ -192,59 +238,67 @@ function codeItemsFromRequest(req) {
 }
 
 // ============ MetaTube Server JSON API ============
-function mtHeaders() {
-  const h = { 'Accept': 'application/json', 'User-Agent': 'MetaTube-Loon/3.1' };
-  if (MT_TOKEN) h['Authorization'] = 'Bearer ' + MT_TOKEN;
+function mtHeaders(cfg) {
+  const h = { 'Accept': 'application/json', 'User-Agent': 'MetaTube-Loon/3.5' };
+  if (cfg && cfg.token) h['Authorization'] = 'Bearer ' + cfg.token;
   return h;
 }
-// 通用 JSON GET：带节流、超时兜底。cb(status, obj)
-function getJSON(path, cb) {
-  const url = MT_SERVER.replace(/\/+$/, '') + path;
-  const fire = function () {
-    let settled = false;
-    const finish = function (status, obj) {
-      if (settled) return;
-      settled = true;
-      cb(status, obj);
-    };
-    later(function () { finish(0, null); }, MT_TIMEOUT_MS + 5000);
-    try {
-      $httpClient.get({ url: url, headers: mtHeaders(), timeout: MT_TIMEOUT_MS }, function (err, resp, data) {
-        const status = err ? 0 : (resp && resp.status ? resp.status : 0);
-        let obj = null;
-        if (status === 200) {
-          try { obj = parseJSON(typeof data === 'string' ? data : JSON.stringify(data || '')); } catch (e) { obj = null; }
-        }
-        finish(status, obj);
-      });
-    } catch (e) { finish(0, null); }
-  };
-  const now = Date.now();
-  const gap = MIN_GAP_MS + Math.floor(Math.random() * GAP_JITTER_MS);
-  const slot = Math.max(now, _lastReqAt) + gap;
-  _lastReqAt = slot;
-  later(fire, slot - now);
-}
-// 轻量 JSON GET（演员头像用）：不占用影片请求的节流时隙，带超时兜底。
-function getActorJSON(path, cb) {
-  const url = MT_SERVER.replace(/\/+$/, '') + path;
+// 单次向某个后端发 GET。cb(status, obj)。判定失败后端由上层 doRequest 负责。
+function httpJSON(cfg, path, cb, extraTimeout) {
+  const url = cfg.server.replace(/\/+$/, '') + path;
   let settled = false;
   const finish = function (status, obj) {
     if (settled) return;
     settled = true;
     cb(status, obj);
   };
-  later(function () { finish(0, null); }, MT_TIMEOUT_MS + 3000);
+  later(function () { finish(0, null); }, MT_TIMEOUT_MS + (extraTimeout || 5000));
   try {
-    $httpClient.get({ url: url, headers: mtHeaders(), timeout: MT_TIMEOUT_MS }, function (err, resp, data) {
+    $httpClient.get({ url: url, headers: mtHeaders(cfg), timeout: MT_TIMEOUT_MS }, function (err, resp, data) {
       const status = err ? 0 : (resp && resp.status ? resp.status : 0);
       let obj = null;
       if (status === 200) {
-        try { obj = parseJSON(typeof data === 'string' ? data : JSON.stringify(data || '')); } catch (e) {}
+        try { obj = parseJSON(typeof data === 'string' ? data : JSON.stringify(data || '')); } catch (e) { obj = null; }
       }
       finish(status, obj);
     });
   } catch (e) { finish(0, null); }
+}
+// 某状态是否代表「后端故障」（需要切换）。404 是番号没收录，不算故障。
+function isBackendFailure(status) {
+  return status === 0 || status === 401 || status === 403 || status === 429 || status === 503 || (status >= 500);
+}
+// 带故障切换的请求：可用后端挨个试，遇到「后端故障」标记冷却并换下一个重试。
+function doRequest(path, cb, extraTimeout) {
+  const list = availableBackends();
+  let idx = 0;
+  const tryNext = function () {
+    if (idx >= list.length) return cb(0, null); // 全部后端都失败
+    const cfg = list[idx++];
+    httpJSON(cfg, path, function (status, obj) {
+      if (isBackendFailure(status)) {
+        markBackendFail(cfg.server);
+        log('backend switch -> try next (' + idx + '/' + list.length + ')');
+        return tryNext();
+      }
+      markBackendOK(cfg.server);
+      cb(status, obj);
+    }, extraTimeout);
+  };
+  tryNext();
+}
+// 通用 JSON GET：带节流、超时兜底、故障切换。cb(status, obj)
+function getJSON(path, cb) {
+  const fire = function () { doRequest(path, cb, 5000); };
+  const now = Date.now();
+  const gap = MIN_GAP_MS + Math.floor(Math.random() * GAP_JITTER_MS);
+  const slot = Math.max(now, _lastReqAt) + gap;
+  _lastReqAt = slot;
+  later(fire, slot - now);
+}
+// 轻量 JSON GET（演员头像用）：不占用影片请求的节流时隙，带超时兜底与故障切换。
+function getActorJSON(path, cb) {
+  doRequest(path, cb, 3000);
 }
 
 // MetaTube MovieInfo -> 脚本内部 meta（字段与 buildEntity 对齐）
@@ -651,10 +705,10 @@ function handleStatus() {
   const body = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<title>MetaTube 刮削状态</title></head><body style="font:15px -apple-system;padding:20px;line-height:1.7;max-width:680px">' +
     '<h2>MetaTube 刮削状态</h2>' +
-    '<p style="padding:10px;border-radius:8px;background:#e3f2fd">刮削源为 <b>MetaTube Server</b>：' + MT_SERVER +
-    '。演员头像来自 Gfriends。</p>' +
+    '<p style="padding:10px;border-radius:8px;background:#e3f2fd">刮削源为 <b>MetaTube Server</b>：' +
+    MT_SERVERS.length + ' 个后端自动故障切换。演员头像来自 Gfriends。</p>' +
     '<table style="border-collapse:collapse;width:100%"><tbody>' +
-    statusRow('后端', MT_SERVER) +
+    statusRow('后端状态', backendLabel()) +
     statusRow('搜索源', MT_FALLBACK ? (MT_PROVIDER || '服务端默认（跨源优先级）') : (MT_PROVIDER || '指定源未设置')) +
     statusRow('演员头像', MT_ACTOR_AVATAR ? '开启' : '关闭') +
     statusRow('影片缓存', nCache + ' 部') +
@@ -691,7 +745,8 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.4.0 loaded | backend=' + MT_SERVER + ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
+log('v3.5.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+    ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | concurrency=' + MT_CONCURRENCY + ' gap=' + MIN_GAP_MS + '~' + (MIN_GAP_MS + GAP_JITTER_MS) + 'ms' +
     ' | cache=sharded-v11 | revision=31 | image=immutable-1y');
