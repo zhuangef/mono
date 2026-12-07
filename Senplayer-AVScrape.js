@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v3.7.1 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v3.7.2 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -18,6 +18,7 @@
 //   v3.7.1：fallback 搜索结果按番号精确过滤（避免 fuzzy 结果选错片/借错图）；
 //           DMM thumb 横版 pl.jpg 转竖版 ps.jpg；javbus.com 图片 403 时从候选源借 DMM 图；
 //           演职人员栏演员名保留日文原文（不翻译）。
+//   v3.7.2：演职人员栏导演名也保留日文原文（与演员栏一致，不翻译）；简介里的导演仍用译文。
 //   配置与自建后端见《v3.0-使用说明.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -758,8 +759,9 @@ function buildEntity(meta, item) {
     // v3.7.1：演职人员栏保留演员原名（日文），不做 DeepL 翻译；简介里的演员仍用译文。
     return { id: String(900000000 + hashNum(name, 90000000)), name: name, character: '', image: img, order: i };
   });
-  const crew = director
-    ? [{ id: String(900000000 + hashNum(meta.director, 90000000)), name: director, job: 'Director', department: 'Directing', image: null }]
+  // v3.7.2：演职人员栏导演名保留日文原名（与演员栏一致，不翻译）；简介里的导演仍用译文。
+  const crew = meta.director
+    ? [{ id: String(900000000 + hashNum(meta.director, 90000000)), name: meta.director, job: 'Director', department: 'Directing', image: null }]
     : [];
   // SenPlayer 只认原生 $tmdb 图片编码：封面伪路径由 handleImage 本地回图。
   const imgPath = '/javdb/' + meta.code + '-v311.jpg';
@@ -1022,7 +1024,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.7.1 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v3.7.2 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
