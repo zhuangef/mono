@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v3.5.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v3.6.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -12,6 +12,7 @@
 //   v3.4.0：每批番号由串行改为并发(MT_CONCURRENCY=5)，请求间隔 400~700ms 降到 150~300ms，
 //           网络等待重叠，大幅缩短批量刮削耗时；全局节流仍错开请求时隙，不会打爆后端。
 //   v3.5.0：改用两个自建后端 + 自动故障切换（首个失败即换下一个，故障后端冷却 10 分钟）。
+//   v3.6.0：主源详情缺预览图时（如 FANZA 的 ABP-984），从搜索结果其他候选源借预览图/封面补全。
 //   配置与自建后端见《v3.0-使用说明.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -73,6 +74,14 @@ function storeDelete(key) {
 }
 function parseJSON(text) {
   try { return JSON.parse(text); } catch (e) { return null; }
+}
+// 取字符串数组：去空、去重（跨源补全预览图用）
+function pickStrings(arr) {
+  const out = [];
+  (arr || []).forEach(function (x) {
+    if (x && typeof x === 'string' && x.trim() && out.indexOf(x.trim()) < 0) out.push(x.trim());
+  });
+  return out;
 }
 
 // ============ 后端故障切换 ============
@@ -413,10 +422,45 @@ function fetchMetaTube(code, raw, cb) {
         if (!meta.title || !meta.code) return cb(null, 'failed');
         if (!meta.cover && first.cover_url) meta.cover = first.cover_url;
         if (!meta.posterThumb && first.thumb_url) meta.posterThumb = first.thumb_url;
+        // 主源缺预览图时，从搜索结果的其他候选源借（如 ABP-984：FANZA 无预览图，JavBus/JAV321 有 13 张）。
+        // 只借图片，不动主源的标题/简介/演员；最多查 2 个候选，失败静默跳过，不拖慢主流程。
+        const fillPreviews = function (done) {
+          const needPreview = !meta.previews || !meta.previews.length;
+          const needCover = !meta.cover || !meta.posterThumb;
+          if (!needPreview && !needCover) return done();
+          const candidates = [];
+          const seenCand = {};
+          for (let i = 1; i < list.length && candidates.length < 2; i++) {
+            const c = list[i];
+            const key = (c && c.provider) + '/' + (c && c.id);
+            if (!c || !c.provider || !c.id || seenCand[key]) continue;
+            seenCand[key] = 1;
+            candidates.push(c);
+          }
+          if (!candidates.length) return done();
+          let left = candidates.length, finished = false;
+          const finish = function () { if (!finished) { finished = true; done(); } };
+          candidates.forEach(function (c) {
+            getJSON('/v1/movies/' + encodeURIComponent(c.provider) + '/' + encodeURIComponent(c.id) + '?lazy=false', function (cs, co) {
+              if (cs === 200 && co && co.data) {
+                const cm = co.data;
+                if ((!meta.previews || !meta.previews.length) && cm.preview_images && cm.preview_images.length) {
+                  meta.previews = pickStrings(cm.preview_images);
+                  log('preview filled from ' + c.provider + '/' + c.id + ' n=' + meta.previews.length + ' | ' + code);
+                }
+                if (!meta.cover && cm.cover_url) { meta.cover = cm.cover_url; log('cover filled from ' + c.provider + ' | ' + code); }
+                if (!meta.posterThumb && (cm.thumb_url || cm.cover_url)) meta.posterThumb = cm.thumb_url || cm.cover_url;
+              }
+              if (--left <= 0) finish();
+            });
+          });
+        };
         // 详情补全后获取演员头像，再交给实体组装
-        fetchActorAvatars(meta.actors, function (imgs) {
-          meta.actorImages = imgs;
-          cb(meta, 'ok');
+        fillPreviews(function () {
+          fetchActorAvatars(meta.actors, function (imgs) {
+            meta.actorImages = imgs;
+            cb(meta, 'ok');
+          });
         });
       });
     });
@@ -745,7 +789,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.5.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v3.6.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | concurrency=' + MT_CONCURRENCY + ' gap=' + MIN_GAP_MS + '~' + (MIN_GAP_MS + GAP_JITTER_MS) + 'ms' +
