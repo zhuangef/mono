@@ -1,4 +1,4 @@
-#!name=Senplayer-AVScrape v3.7.3 (MetaTube源)
+#!name=Senplayer-AVScrape (AV番号刮削)
 #!desc=用 MetaTube Server API 替换 TMDB 匹配结果；番号精确过滤、竖版海报修正、javbus 防盗链图自动换源；翻译默认关闭不上传任何文本（全部保留日文原文）；图片落盘 SenPlayer。
 #!author=Muse
 #!icon=https://raw.githubusercontent.com/Loon0x00/loon/main/icon.png
@@ -9,16 +9,16 @@
 #   源优先级沿用服务端默认；封面/预览/演员头像走本地回图，带长期缓存头由 SenPlayer 落盘。
 # ★ 部署：覆盖同名 Senplayer-AVScrape.js 即可，LOON 里「更新插件」刷新脚本。
 # ★ 状态/清缓存：https://javdb.com/javdb-cookie/status
-#   配置与自建后端见《v3.0-使用说明.md》。
+#   配置与自建后端见《Senplayer-AVScrape.md》。
 # ★ 关键前提：[MITM] hostname 必须包含刮削节点，否则 LOON 不解密 HTTPS，脚本读不到请求体。
 #   已内置 *.senmuse.com（含任意地区节点）、image.tmdb.org 与控制页域名 javdb.com。
 #   若抓包无 [JavDBScrape] 日志：确认已信任 LOON CA，并重新导入本插件一次。
 
 [Script]
-http-request ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, requires-body=true, timeout=5, tag=JavDBScrape-Req
-http-response ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, requires-body=true, timeout=120, tag=JavDBScrape-Resp
-http-request ^https://image\.tmdb\.org/t/p/[^/]+/javdb/ script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, timeout=5, tag=JavDBScrape-Img
-http-request ^https://javdb\.com/javdb-cookie/(status|clear) script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, timeout=5, tag=JavDBScrape-Status
+http-request ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, requires-body=true, timeout=5, tag=AVScrape-Req
+http-response ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, requires-body=true, timeout=120, tag=AVScrape-Resp
+http-request ^https://image\.tmdb\.org/t/p/[^/]+/javdb/ script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, timeout=5, tag=AVScrape-Img
+http-request ^https://javdb\.com/javdb-cookie/(status|clear) script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, timeout=5, tag=AVScrape-Status
 
 [MITM]
 hostname = *.senmuse.com, image.tmdb.org, javdb.com
