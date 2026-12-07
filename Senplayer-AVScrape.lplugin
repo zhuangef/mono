@@ -12,7 +12,7 @@
 #   配置与自建后端见《Senplayer-AVScrape.md》。
 # ★ 关键前提：[MITM] hostname 必须包含刮削节点，否则 LOON 不解密 HTTPS，脚本读不到请求体。
 #   已内置 *.senmuse.com（含任意地区节点）、image.tmdb.org 与控制页域名 javdb.com。
-#   若抓包无 [JavDBScrape] 日志：确认已信任 LOON CA，并重新导入本插件一次。
+#   若抓包无 [AVScrape] 日志：确认已信任 LOON CA，并重新导入本插件一次。
 
 [Script]
 http-request ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, requires-body=true, timeout=5, tag=AVScrape-Req
