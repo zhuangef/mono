@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v3.7.3 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v3.7.4 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -22,6 +22,7 @@
 //   v3.7.3：默认关闭 DeepL 翻译（DEEPL_ENABLED=false），不向任何第三方上传文本、清空明文 key；
 //           即使旧缓存里已有译文也不再显示，标题/简介/类别全部保留日文原文。
 //           如需重新开启：把 DEEPL_ENABLED 改回 true 并填入自己的 DEEPL_KEY。
+//   v3.7.4：标题 = 番号 + 标题 + 分类；简介 = 番号 + 标题 + 片商 + 系列 + summary（均按序拼接，日文原文）。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -704,24 +705,23 @@ function buildEntity(meta, item) {
   const translatedTitle = tv('title', null, meta.title) || meta.code;
   const studio = tv('studio', null, meta.studio);
   const series = tv('series', null, meta.series);
-  const director = tv('director', null, meta.director);
-  const actors = tv('actors', null, meta.actors) || [];
   const categories = [];
   (tv('categories', null, meta.categories) || []).forEach(function (name) { if (name && categories.indexOf(name) < 0) categories.push(name); });
   // 分类全部用 • 串成一个标签
   const genreStr = categories.join('•');
   const genreGroups = genreStr ? [genreStr] : [];
+  // v3.7.4：简介 = 番号；标题；片商：X；系列：X；summary（按序拼接，缺失字段跳过）。
   const overviewParts = [];
+  if (meta.code) overviewParts.push(meta.code);
+  if (translatedTitle) overviewParts.push(translatedTitle);
   if (studio) overviewParts.push('片商：' + studio);
   if (series) overviewParts.push('系列：' + series);
-  if (director) overviewParts.push('导演：' + director);
-  if (actors.length) overviewParts.push('演员：' + actors.join('、'));
+  if (meta.summary) overviewParts.push(meta.summary);
   const now = Date.now();
-  // 标题前加番号（已带则不重复）；标题后再复制一份类别标签（• 分隔）。
+  // 标题 = 番号 + 标题 + 分类（番号已带则不重复；分类 • 分隔）。
   let displayTitle = translatedTitle;
   if (meta.code && displayTitle.indexOf(meta.code) !== 0) displayTitle = meta.code + ' ' + displayTitle;
   if (genreStr) displayTitle += ' ' + genreStr;
-  // v3.7：简介去掉番号前缀，只保留片商/系列/导演/演员的（译文）描述。
   const displayOverview = overviewParts.length ? overviewParts.join('；') : translatedTitle;
   const entityItem = {
     provider: 'tmdb',
@@ -1030,7 +1030,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.7.3 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v3.7.4 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
