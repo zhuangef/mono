@@ -1,7 +1,13 @@
-# Senplayer-AVScrape v3.7.6 — MetaTube 源（翻译默认关闭）
+# Senplayer-AVScrape v3.7.7 — MetaTube 源（翻译默认关闭）
 
 > **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可，LOON 里「更新插件」刷新脚本。lplugin 规则段未改、不用重新导入。
 > （若你是从更早的 `-v2.17` 旧插件升级，需先删旧插件、用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。）
+
+## v3.7.7：试让简介弹窗不显示分类
+
+弹窗方括号段在 `originalTitle` 置空时显示的是完整 `title`（含分类），存在一种可能：方括号段优先取 `originalTitle`、为空才回退 `title`。本版把 `originalTitle` 改填不带分类的 `番号 标题`，`title` 与 `overview` 不变。若真机弹窗方括号段变为 `[番号 标题]`，即达成弹窗不显示分类且标题不受影响；若仍含分类，说明方括号段确为 `title` 本身，那就只能从 `title` 里去掉分类（分类仍保留在 genres 标签里）。
+
+> **生效方式**：LOON 更新插件后，删片重匹配一部复测即可判定。
 
 ## v3.7.6：简介重复真因修正（弹窗拼的是 [title]）
 

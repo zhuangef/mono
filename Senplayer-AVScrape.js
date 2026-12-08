@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v3.7.6 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v3.7.7 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -28,6 +28,8 @@
 //           简介里番号与标题改为空格分隔（番号 标题；片商：X；系列：X；简介：summary）。
 //   v3.7.6：实测 originalTitle 置空后简介仍重复，确认弹窗拼在 overview 前的是 [title] 而非 [originalTitle]。
 //           标题保持不变（番号 标题 分类），overview 去掉番号+标题段，只留片商/系列/简介：summary，避免与 [title] 重复。
+//   v3.7.7：试让简介弹窗不显示分类——弹窗方括号段可能是 originalTitle 为空时回退 title，
+//           故 originalTitle 改填不带分类的「番号 标题」；若弹窗优先用 originalTitle，分类即从弹窗消失，title 不受影响。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -739,8 +741,9 @@ function buildEntity(meta, item) {
     type: 'movie',
     language: language,
     title: displayTitle,
-    // 保持置空：简介弹窗拼的是 [title]（v3.7.6 实测确认），originalTitle 不参与，但置空可避免其他位置重复显示标题。
-    originalTitle: '',
+    // v3.7.7：填不带分类的「番号 标题」。简介弹窗方括号段若优先取 originalTitle（为空才回退 title），
+    // 弹窗即不显示分类；title 本身不变。真机复测若仍显示分类，说明方括号段确为 title，只能从 title 里去掉分类。
+    originalTitle: codeTitle,
     overview: displayOverview,
     releaseDate: /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate || '') ? meta.releaseDate : '',
     year: year,
@@ -1041,7 +1044,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.7.6 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v3.7.7 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +

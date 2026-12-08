@@ -1,5 +1,5 @@
 #!name=Senplayer-AVScrape (AV番号刮削)
-#!desc=用 MetaTube Server API 替换 TMDB 匹配结果；标题=番号+标题+分类，简介=片商；系列；简介：summary（弹窗自带[title]，overview不重复番号标题）；番号精确过滤、竖版海报修正、javbus 防盗链图换源；翻译默认关闭不上传文本；图片落盘 SenPlayer。
+#!desc=用 MetaTube Server API 替换 TMDB 匹配结果；标题=番号+标题+分类，简介=片商；系列；简介：summary（overview不重复番号标题，originalTitle不带分类试去弹窗分类）；番号精确过滤、竖版海报修正、javbus 防盗链图换源；翻译默认关闭不上传文本；图片落盘 SenPlayer。
 #!author=Muse
 #!icon=https://raw.githubusercontent.com/Loon0x00/loon/main/icon.png
 #!homepage=https://javdb.com/javdb-cookie/status
