@@ -1,7 +1,13 @@
-# Senplayer-AVScrape v3.7.5 — MetaTube 源（翻译默认关闭）
+# Senplayer-AVScrape v3.7.6 — MetaTube 源（翻译默认关闭）
 
 > **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可，LOON 里「更新插件」刷新脚本。lplugin 规则段未改、不用重新导入。
 > （若你是从更早的 `-v2.17` 旧插件升级，需先删旧插件、用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。）
+
+## v3.7.6：简介重复真因修正（弹窗拼的是 [title]）
+
+v3.7.5 把 `originalTitle` 置空后真机实测简介仍重复，确认 SenPlayer 简介弹窗拼在 `overview` 前面的是 `[title]`，不是 `[originalTitle]`。标题保持不变（`番号 标题 分类`），改为 `overview` 去掉番号+标题段，只留 `片商：X；系列：X；简介：summary`（缺失字段跳过，全缺失时 overview 为空、弹窗只剩 `[title]`）。弹窗最终显示为 `[番号 标题 分类] 片商：X；系列：X；简介：summary`，番号标题只出现一遍。`originalTitle` 继续置空。
+
+> **生效方式**：LOON 更新插件后，已刮过的片子需在 SenPlayer 删片重匹配（或状态页清缓存后重刮）才会换成新简介。
 
 ## v3.7.5：修复简介重复，简介格式微调
 

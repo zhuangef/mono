@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v3.7.5 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v3.7.6 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -26,6 +26,8 @@
 //   v3.7.5：修复简介重复——SenPlayer 会把 originalTitle 以 [originalTitle] 形式拼在 overview 前，
 //           原先 originalTitle 与 title 同值，故简介弹窗先出现一遍完整标题再出现 overview；现置空 originalTitle。
 //           简介里番号与标题改为空格分隔（番号 标题；片商：X；系列：X；简介：summary）。
+//   v3.7.6：实测 originalTitle 置空后简介仍重复，确认弹窗拼在 overview 前的是 [title] 而非 [originalTitle]。
+//           标题保持不变（番号 标题 分类），overview 去掉番号+标题段，只留片商/系列/简介：summary，避免与 [title] 重复。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -713,7 +715,6 @@ function buildEntity(meta, item) {
   // 分类全部用 • 串成一个标签
   const genreStr = categories.join('•');
   const genreGroups = genreStr ? [genreStr] : [];
-  // v3.7.5：简介 = 番号 标题；片商：X；系列：X；简介：summary（番号与标题空格分隔，其余中文分号拼接，缺失字段跳过）。
   // 标题本身已带番号时先剥掉旧分隔符，避免番号重复、或出现「番号；标题」。
   let bareTitle = translatedTitle;
   if (meta.code && bareTitle.indexOf(meta.code) === 0) {
@@ -721,8 +722,9 @@ function buildEntity(meta, item) {
     if (!rest || /^[\s；;：:]/.test(rest)) bareTitle = rest.replace(/^[\s；;：:-]+/, '');
   }
   const codeTitle = meta.code ? (bareTitle ? meta.code + ' ' + bareTitle : meta.code) : bareTitle;
+  // v3.7.6：SenPlayer 简介弹窗会把 title 以 [title] 形式拼在 overview 前（实测确认，与 originalTitle 无关），
+  // 故 overview 不再放番号+标题，只留片商/系列/简介：summary，否则番号标题会在弹窗里出现两遍。
   const overviewParts = [];
-  if (codeTitle) overviewParts.push(codeTitle);
   if (studio) overviewParts.push('片商：' + studio);
   if (series) overviewParts.push('系列：' + series);
   if (meta.summary) overviewParts.push(meta.summary.indexOf('简介：') === 0 ? meta.summary : '简介：' + meta.summary);
@@ -730,15 +732,14 @@ function buildEntity(meta, item) {
   // 标题 = 番号 + 标题 + 分类（番号与标题空格分隔；分类 • 分隔）。
   let displayTitle = codeTitle;
   if (genreStr) displayTitle += ' ' + genreStr;
-  const displayOverview = overviewParts.length ? overviewParts.join('；') : translatedTitle;
+  const displayOverview = overviewParts.join('；'); // 全缺失时为空，弹窗只剩 SenPlayer 自拼的 [title]，不回填标题免重复
   const entityItem = {
     provider: 'tmdb',
     providerId: String(fakeId),
     type: 'movie',
     language: language,
     title: displayTitle,
-    // SenPlayer 简介弹窗会把 originalTitle 以 [originalTitle] 拼在 overview 前；
-    // 与 title 同值会让番号/标题/分类在简介里重复一遍，故置空（v3.7.5）。
+    // 保持置空：简介弹窗拼的是 [title]（v3.7.6 实测确认），originalTitle 不参与，但置空可避免其他位置重复显示标题。
     originalTitle: '',
     overview: displayOverview,
     releaseDate: /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate || '') ? meta.releaseDate : '',
@@ -1040,7 +1041,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.7.5 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v3.7.6 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
