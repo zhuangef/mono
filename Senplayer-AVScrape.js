@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v3.7.7 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v3.7.8 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -30,6 +30,8 @@
 //           标题保持不变（番号 标题 分类），overview 去掉番号+标题段，只留片商/系列/简介：summary，避免与 [title] 重复。
 //   v3.7.7：试让简介弹窗不显示分类——弹窗方括号段可能是 originalTitle 为空时回退 title，
 //           故 originalTitle 改填不带分类的「番号 标题」；若弹窗优先用 originalTitle，分类即从弹窗消失，title 不受影响。
+//           （真机实测方括号段确为 title、非 originalTitle 回退，弹窗分类暂时保留不处理。）
+//   v3.7.8：summary 本身含换行时压成单行再拼进 overview（中日文断行直接接上，西文断行补空格，<br> 一并去掉）。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -729,7 +731,17 @@ function buildEntity(meta, item) {
   const overviewParts = [];
   if (studio) overviewParts.push('片商：' + studio);
   if (series) overviewParts.push('系列：' + series);
-  if (meta.summary) overviewParts.push(meta.summary.indexOf('简介：') === 0 ? meta.summary : '简介：' + meta.summary);
+  // v3.7.8：summary 压成单行（在组装时处理，旧缓存里的换行 summary 重刮即生效，无需清缓存）。
+  const summaryText = String(meta.summary || '').trim()
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/[ \t]*[\r\n\u2028\u2029]+[ \t]*/g, function (m, offset, str) {
+      const prev = str.charAt(offset - 1), next = str.charAt(offset + m.length);
+      if (!prev || !next) return '';
+      // 中日文/全角标点相邻直接接上；西文单词断行补一个空格，避免粘连。
+      return /[\u3000-\u9fff\uff00-\uffef]/.test(prev) || /[\u3000-\u9fff\uff00-\uffef]/.test(next) ? '' : ' ';
+    })
+    .trim();
+  if (summaryText) overviewParts.push(summaryText.indexOf('简介：') === 0 ? summaryText : '简介：' + summaryText);
   const now = Date.now();
   // 标题 = 番号 + 标题 + 分类（番号与标题空格分隔；分类 • 分隔）。
   let displayTitle = codeTitle;
@@ -1044,7 +1056,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.7.7 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v3.7.8 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +

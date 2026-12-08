@@ -1,7 +1,11 @@
-# Senplayer-AVScrape v3.7.7 — MetaTube 源（翻译默认关闭）
+# Senplayer-AVScrape v3.7.8 — MetaTube 源（翻译默认关闭）
 
 > **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可，LOON 里「更新插件」刷新脚本。lplugin 规则段未改、不用重新导入。
 > （若你是从更早的 `-v2.17` 旧插件升级，需先删旧插件、用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。）
+
+## v3.7.8：summary 压成单行
+
+真机确认弹窗方括号段确为 `title`、不是 `originalTitle` 回退，弹窗显示分类这点暂时不处理。`summary` 本身含换行时，组装 `overview` 前先压成单行：中日文断行直接接上，西文单词断行补一个空格，`<br>` 一并去掉。处理在组装阶段，旧缓存里的换行 summary 删片重匹配即生效，无需清缓存。
 
 ## v3.7.7：试让简介弹窗不显示分类
 
