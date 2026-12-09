@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v3.7.8 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v3.7.9 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -32,6 +32,8 @@
 //           故 originalTitle 改填不带分类的「番号 标题」；若弹窗优先用 originalTitle，分类即从弹窗消失，title 不受影响。
 //           （真机实测方括号段确为 title、非 originalTitle 回退，弹窗分类暂时保留不处理。）
 //   v3.7.8：summary 本身含换行时压成单行再拼进 overview（中日文断行直接接上，西文断行补空格，<br> 一并去掉）。
+//   v3.7.9：演员名归一——直查 Gfriends Filetree.json 索引，同一演员不同名字统一显示为组内简体中文名
+//           （无简体名时用主流艺名）；解析结果按演员逐个缓存，索引整表不落盘，拉取失败保持原名。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -72,6 +74,22 @@ const DEEPL_BATCH = 50;               // 单次请求最多文本条数（DeepL 
 const DEEPL_CONCURRENCY = 3;          // 同时发出的 DeepL 请求数（避免免费账户 429）
 const DEEPL_MIN_GAP_MS = 120;         // 相邻 DeepL 请求最小间隔
 const DEEPL_TIMEOUT_MS = 15000;       // 单次翻译超时
+// ---- 演员名归一（v3.7.9，Gfriends 索引直查） ----
+// 同一演员的不同名字（曾用名/译名等）统一显示为 Gfriends 组内的简体中文名，无简体名时用主流艺名。
+// 索引 Filetree.json 约 6.5MB（gzip 约 1MB）：只在出现未缓存演员且距上次成功拉取超过 24 小时才拉一次，
+// 内存里解析、只解析本批名字，整表不落盘（persistentStore 单值有大小上限，有 OOM 前科）；
+// 解析结果按演员逐个缓存（gf_alias_<原名>），拉取/解析失败保持原名、不阻断刮削。
+const GF_ALIAS_ENABLED = true;        // 演员名归一开关
+const GF_FILETREE_URLS = [            // 索引地址：jsdelivr 镜像优先，raw 兜底
+  'https://cdn.jsdelivr.net/gh/gfriends/gfriends@master/Filetree.json',
+  'https://cdn.jsdelivr.net/gh/xinxin8816/gfriends/Filetree.json',
+  'https://raw.githubusercontent.com/gfriends/gfriends/master/Filetree.json'
+];
+const GF_ALIAS_TTL_MS = 30 * 24 * 3600 * 1000;      // 正结果缓存 30 天
+const GF_ALIAS_NEG_TTL_MS = 7 * 24 * 3600 * 1000;   // 负结果（查不到/歧义）缓存 7 天
+const GF_INDEX_MIN_INTERVAL_MS = 24 * 3600 * 1000;  // 成功拉索引后 24 小时内不再拉
+const GF_INDEX_FAIL_RETRY_MS = 3600 * 1000;         // 拉取失败后 1 小时内不重试
+const GF_ALIAS_TIMEOUT_MS = 30000;                  // 单次拉索引超时
 // ==================================================================
 
 const REQ_KEY = 'senplayer_javdb_req_v2';                 // 番号暂存
@@ -81,6 +99,9 @@ const CACHE_PREFIX = 'smt_v11_';                          // 影片缓存: smt_v
 const CACHE_INDEX_KEY = 'smt_v11_index';                  // 索引: 仅存番号字符串数组（很小）
 const ACTOR_PREFIX = 'smta_v11_';                         // 演员头像缓存: smta_v11_<演员名>
 const ACTOR_INDEX_KEY = 'smta_v11_index';                 // 演员索引: 演员名数组（很小）
+const GF_ALIAS_PREFIX = 'gf_alias_';                      // 演员名归一缓存: gf_alias_<原名> -> {name, ts}
+const GF_ALIAS_INDEX_KEY = 'gf_alias_index';              // 归一缓存索引: 原名数组（清缓存用）
+const GF_ALIAS_STATE_KEY = 'gf_alias_state_v1';           // 索引拉取状态 {okAt, failAt}
 const OLD_CACHE_KEY = 'senplayer_metatube_cache_v10';     // 旧大对象缓存（一次性迁移后删除）
 const OLD_ACTOR_KEY = 'senplayer_metatube_actor_v1';
 const CACHE_TTL_MS = 30 * 24 * 3600 * 1000;
@@ -333,6 +354,182 @@ function actorSet(name, url) {
   const idx = storeRead(ACTOR_INDEX_KEY) || [];
   if (idx.indexOf(name) < 0) { idx.push(name); storeWrite(ACTOR_INDEX_KEY, idx); }
 }
+// ============ 演员名归一（v3.7.9，Gfriends Filetree 索引直查） ============
+// Filetree 结构：Content/<目录>/<名字>.jpg -> <主流艺名>.jpg?t=<ts>，
+// 别名键含曾用名、简中/繁中译名、片假名、罗马拼音，全部指向主流艺名文件。
+function gfCleanName(fn) {
+  let n = String(fn || '').split('?')[0];
+  if (/\.jpg$/i.test(n)) n = n.slice(0, -4);
+  if (n.indexOf('AI-Fix-') === 0) n = n.slice(7);
+  return n.trim();
+}
+// 简体/繁体特征字（仅用于组内候选打分，不做繁简转换）
+const GF_SIMP_CHARS = '仓诗织玛丽樱凉梦东车马龙凤龟齐齿龄见贝页风飞饭馆馆这进远运还过达选连迟适逊递逻邓郑郭阎陆陈陇陕韩顾颂顿颁颅领颇颈频题颜额颠类页顶项顺须顽顾顿颁';
+const GF_TRAD_CHARS = '倉詩織瑪麗櫻涼夢東車馬龍鳳龜齊齒齡見貝頁風飛飯這進遠運還過達選連遲適遜遞邏鄧鄭郭閻陸陳隴陝韓顧頌頓頒顱領頗頸頻題顏額顛類頂項順須頑';
+// 组内选规范名：候选为纯汉字名（无假名/罗马拼音/数字后缀）；
+// 打分 = 与主流艺名共享字数*10 + 共同前缀字数*5 + 简体特征字*3 - 繁体特征字*2；
+// 无纯汉字候选时用主流艺名。主流艺名本身也是候选，共享字最多时自然胜出。
+function gfPickCanonical(main, groupNames) {
+  const cands = [];
+  const seen = {};
+  [main].concat(groupNames || []).forEach(function (n) {
+    if (n && !seen[n] && /^[\u3400-\u9fff]+$/.test(n)) { seen[n] = 1; cands.push(n); }
+  });
+  if (!cands.length) return main;
+  let best = main, bestScore = -Infinity;
+  cands.forEach(function (cand) {
+    let shared = 0;
+    const mainChars = {};
+    for (let i = 0; i < main.length; i++) mainChars[main.charAt(i)] = 1;
+    for (let i = 0; i < cand.length; i++) if (mainChars[cand.charAt(i)]) shared++;
+    let prefix = 0;
+    while (prefix < cand.length && prefix < main.length && cand.charAt(prefix) === main.charAt(prefix)) prefix++;
+    let score = shared * 10 + prefix * 5;
+    for (let i = 0; i < cand.length; i++) {
+      const ch = cand.charAt(i);
+      if (GF_SIMP_CHARS.indexOf(ch) >= 0) score += 3;
+      if (GF_TRAD_CHARS.indexOf(ch) >= 0) score -= 2;
+    }
+    if (score > bestScore) { bestScore = score; best = cand; }
+  });
+  return best;
+}
+function gfAliasGet(name) {
+  const rec = storeRead(GF_ALIAS_PREFIX + name);
+  if (!rec || typeof rec.ts !== 'number') return undefined; // 未缓存
+  const ttl = rec.name ? GF_ALIAS_TTL_MS : GF_ALIAS_NEG_TTL_MS;
+  if (Date.now() - rec.ts >= ttl) return undefined; // 已过期
+  return rec.name || null; // null = 负结果（查不到/歧义，保持原名）
+}
+function gfAliasSet(name, canonical) {
+  storeWrite(GF_ALIAS_PREFIX + name, { name: canonical || null, ts: Date.now() });
+  const idx = storeRead(GF_ALIAS_INDEX_KEY) || [];
+  if (idx.indexOf(name) < 0) { idx.push(name); storeWrite(GF_ALIAS_INDEX_KEY, idx); }
+}
+// 拉 Filetree 索引（镜像挨个试），成功 cb(contentObj)，失败 cb(null)。不阻断刮削。
+function fetchFiletree(cb) {
+  if (typeof $httpClient === 'undefined' || typeof $httpClient.get !== 'function') return cb(null);
+  let idx = 0, settled = false;
+  const finish = function (content) { if (!settled) { settled = true; cb(content); } };
+  later(function () { finish(null); }, GF_ALIAS_TIMEOUT_MS * GF_FILETREE_URLS.length + 5000);
+  const tryNext = function () {
+    if (settled) return;
+    if (idx >= GF_FILETREE_URLS.length) return finish(null);
+    const url = GF_FILETREE_URLS[idx++];
+    try {
+      $httpClient.get({ url: url, headers: { 'Accept': 'application/json' }, timeout: GF_ALIAS_TIMEOUT_MS }, function (err, resp, data) {
+        if (settled) return;
+        const status = err ? 0 : (resp && resp.status ? resp.status : 0);
+        let obj = null;
+        if (status === 200 && data) {
+          try { obj = parseJSON(typeof data === 'string' ? data : JSON.stringify(data)); } catch (e) { obj = null; }
+        }
+        if (obj && obj.Content && typeof obj.Content === 'object') return finish(obj.Content);
+        log('gf filetree fetch failed status=' + status + ' url#' + idx);
+        tryNext();
+      });
+    } catch (e) { tryNext(); }
+  };
+  tryNext();
+}
+// 解析一批演员原名 -> {原名: 规范名}（只含需要改名的）。cb(map)，任何失败都回调空映射。
+function resolveActorAliases(names, cb) {
+  const out = {};
+  if (!GF_ALIAS_ENABLED || !names || !names.length) return cb(out);
+  const pending = [];
+  names.forEach(function (name) {
+    if (!name || out[name] !== undefined || pending.indexOf(name) >= 0) return;
+    const cached = gfAliasGet(name);
+    if (cached === undefined) pending.push(name);
+    else if (cached && cached !== name) out[name] = cached;
+  });
+  if (!pending.length) return cb(out);
+  const state = storeRead(GF_ALIAS_STATE_KEY) || {};
+  const now = Date.now();
+  const throttled = (state.okAt && now - state.okAt < GF_INDEX_MIN_INTERVAL_MS) ||
+                    (state.failAt && now - state.failAt < GF_INDEX_FAIL_RETRY_MS);
+  if (throttled) {
+    log('gf alias skip fetch (throttled) pending=' + pending.length);
+    return cb(out);
+  }
+  fetchFiletree(function (content) {
+    if (!content) {
+      storeWrite(GF_ALIAS_STATE_KEY, { okAt: state.okAt || 0, failAt: Date.now() });
+      log('gf alias index unavailable, keep original names pending=' + pending.length);
+      return cb(out);
+    }
+    storeWrite(GF_ALIAS_STATE_KEY, { okAt: Date.now(), failAt: 0 });
+    try {
+      // 第一遍：只找本批名字指向的主流艺名（歧义 = 指向多个主流艺名，不归一）
+      const pendingSet = {};
+      pending.forEach(function (n) { pendingSet[n] = 1; });
+      const name2canons = {};
+      Object.keys(content).forEach(function (dir) {
+        const files = content[dir] || {};
+        Object.keys(files).forEach(function (k) {
+          const key = gfCleanName(k);
+          if (!pendingSet[key]) return;
+          const canon = gfCleanName(files[k]);
+          if (!canon) return;
+          if (!name2canons[key]) name2canons[key] = {};
+          name2canons[key][canon] = 1;
+        });
+      });
+      const wantedCanons = {};
+      pending.forEach(function (n) {
+        const canons = name2canons[n] ? Object.keys(name2canons[n]) : [];
+        if (canons.length === 1) wantedCanons[canons[0]] = 1;
+      });
+      // 第二遍：只收集这些主流艺名的组内名字（选简体名用），不建全表
+      const groups = {};
+      if (Object.keys(wantedCanons).length) {
+        Object.keys(content).forEach(function (dir) {
+          const files = content[dir] || {};
+          Object.keys(files).forEach(function (k) {
+            const canon = gfCleanName(files[k]);
+            if (!wantedCanons[canon]) return;
+            const key = gfCleanName(k);
+            if (!key) return;
+            if (!groups[canon]) groups[canon] = {};
+            groups[canon][key] = 1;
+          });
+        });
+      }
+      let resolved = 0;
+      pending.forEach(function (n) {
+        const canons = name2canons[n] ? Object.keys(name2canons[n]) : [];
+        if (canons.length !== 1) { gfAliasSet(n, null); return; } // 查不到/歧义：负缓存
+        const main = canons[0];
+        const canonical = gfPickCanonical(main, Object.keys(groups[main] || {}));
+        gfAliasSet(n, canonical);
+        if (canonical && canonical !== n) { out[n] = canonical; resolved++; }
+      });
+      log('gf alias resolved=' + resolved + '/' + pending.length);
+    } catch (e) {
+      log('gf alias parse error ' + e);
+    }
+    cb(out);
+  });
+}
+// 给每部 meta 挂 _aliasMap（仅内存，不落盘）：覆盖新鲜刮削与缓存命中两条路径。
+function attachAliasMaps(metas, cb) {
+  if (!GF_ALIAS_ENABLED) return cb();
+  const names = [];
+  Object.keys(metas || {}).forEach(function (code) {
+    ((metas[code] && metas[code].actors) || []).forEach(function (a) {
+      const n = String(a || '').replace(/♀/g, '').trim();
+      if (n && names.indexOf(n) < 0) names.push(n);
+    });
+  });
+  if (!names.length) return cb();
+  resolveActorAliases(names, function (map) {
+    Object.keys(metas || {}).forEach(function (code) {
+      if (metas[code]) metas[code]._aliasMap = map;
+    });
+    cb();
+  });
+}
+
 // 一次性迁移旧版大对象缓存到分片（保留已刮结果，避免重新刮上千部）。
 function migrateOldCache() {
   const MIG_KEY = 'smt_v11_migrated';
@@ -746,7 +943,19 @@ function buildEntity(meta, item) {
   // 标题 = 番号 + 标题 + 分类（番号与标题空格分隔；分类 • 分隔）。
   let displayTitle = codeTitle;
   if (genreStr) displayTitle += ' ' + genreStr;
-  const displayOverview = overviewParts.join('；'); // 全缺失时为空，弹窗只剩 SenPlayer 自拼的 [title]，不回填标题免重复
+  let displayOverview = overviewParts.join('；'); // 全缺失时为空，弹窗只剩 SenPlayer 自拼的 [title]，不回填标题免重复
+  // v3.7.9：标题/overview 里出现本片演员原名时替换为规范名（只替换本片演员，长名优先防部分重叠）。
+  const aliasMap = meta._aliasMap || {};
+  const aliasPairs = Object.keys(aliasMap)
+    .filter(function (orig) { return (meta.actors || []).some(function (a) { return String(a || '').replace(/♀/g, '').trim() === orig; }); })
+    .sort(function (a, b) { return b.length - a.length; });
+  const applyAliasText = function (text) {
+    let t = String(text || '');
+    aliasPairs.forEach(function (orig) { t = t.split(orig).join(aliasMap[orig]); });
+    return t;
+  };
+  displayTitle = applyAliasText(displayTitle);
+  displayOverview = applyAliasText(displayOverview);
   const entityItem = {
     provider: 'tmdb',
     providerId: String(fakeId),
@@ -755,7 +964,7 @@ function buildEntity(meta, item) {
     title: displayTitle,
     // v3.7.7：填不带分类的「番号 标题」。简介弹窗方括号段若优先取 originalTitle（为空才回退 title），
     // 弹窗即不显示分类；title 本身不变。真机复测若仍显示分类，说明方括号段确为 title，只能从 title 里去掉分类。
-    originalTitle: codeTitle,
+    originalTitle: applyAliasText(codeTitle),
     overview: displayOverview,
     releaseDate: /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate || '') ? meta.releaseDate : '',
     year: year,
@@ -783,13 +992,19 @@ function buildEntity(meta, item) {
     detailSchema: 6,
     ratings: ratings
   };
-  // 演员头像按原名索引（meta.actorImages 的 key 是日文原名），显示名用译文。
-  const cast = (meta.actors || []).map(function (name, i) {
+  // 演员头像按原名索引（meta.actorImages 的 key 是原名），显示名用 v3.7.9 归一后的规范名；
+  // 演员 id 按规范名 hash，同一人不同名义归到同一演员；同片同人多名去重（保留首次出现，头像索引不变）。
+  const cast = [];
+  const castSeen = {};
+  (meta.actors || []).forEach(function (name, i) {
+    const bare = String(name || '').replace(/♀/g, '').trim();
+    const displayName = aliasMap[bare] || name;
+    if (castSeen[displayName]) return;
+    castSeen[displayName] = 1;
     const img = meta.actorImages && meta.actorImages[name]
       ? { $tmdb: ['/javdb/' + meta.code + '-a' + i + '-v311.jpg', 'w185'] }
       : null;
-    // v3.7.1：演职人员栏保留演员原名（日文），不做 DeepL 翻译；简介里的演员仍用译文。
-    return { id: String(900000000 + hashNum(name, 90000000)), name: name, character: '', image: img, order: i };
+    cast.push({ id: String(900000000 + hashNum(displayName, 90000000)), name: displayName, character: '', image: img, order: cast.length });
   });
   // v3.7.2：演职人员栏导演名保留日文原名（与演员栏一致，不翻译）；简介里的导演仍用译文。
   const crew = meta.director
@@ -914,9 +1129,11 @@ function handleResponse() {
   let emitted = false, translating = false;
   const finalize = function () {
     if (emitted || translating) return;
-    if (!DEEPL_ENABLED || _deeplDisabled) return emit();
+    // v3.7.9：组装实体前先做演员名归一（新鲜刮削与缓存命中都覆盖），失败保持原名。
+    const afterTranslate = function () { attachAliasMaps(metas, function () { emit(); }); };
+    if (!DEEPL_ENABLED || _deeplDisabled) return afterTranslate();
     translating = true;
-    translateMetas(metas, function () { emit(); });
+    translateMetas(metas, function () { afterTranslate(); });
   };
   const emit = function () {
     if (emitted) return;
@@ -1021,6 +1238,7 @@ function handleStatus() {
     statusRow('后端状态', backendLabel()) +
     statusRow('搜索源', MT_FALLBACK ? (MT_PROVIDER || '服务端默认（跨源优先级）') : (MT_PROVIDER || '指定源未设置')) +
     statusRow('演员头像', MT_ACTOR_AVATAR ? '开启' : '关闭') +
+    statusRow('演员名归一', GF_ALIAS_ENABLED ? '开启（Gfriends 索引，简体规范名）' : '关闭') +
     statusRow('DeepL 翻译', !DEEPL_ENABLED ? '关闭' : (_deeplDisabled ? '已停用（配额/鉴权失败）' : '开启 → ' + DEEPL_TARGET + '（标题/简介/类别）')) +
     statusRow('影片缓存', nCache + ' 部') +
     statusRow('演员头像缓存', nActor + ' 位演员') +
@@ -1040,8 +1258,12 @@ function handleClearCache() {
   idx.forEach(function (code) { try { $persistentStore.write('', CACHE_PREFIX + code); } catch (e) {} });
   const actorIdx = storeRead(ACTOR_INDEX_KEY) || [];
   actorIdx.forEach(function (name) { try { $persistentStore.write('', ACTOR_PREFIX + name); } catch (e) {} });
+  const gfIdx = storeRead(GF_ALIAS_INDEX_KEY) || [];
+  gfIdx.forEach(function (name) { try { $persistentStore.write('', GF_ALIAS_PREFIX + name); } catch (e) {} });
   storeWrite(CACHE_INDEX_KEY, []);
   storeWrite(ACTOR_INDEX_KEY, []);
+  storeWrite(GF_ALIAS_INDEX_KEY, []);
+  storeDelete(GF_ALIAS_STATE_KEY);
   storeDelete(OLD_CACHE_KEY);
   storeDelete(OLD_ACTOR_KEY);
   storeDelete(REQ_KEY);
@@ -1056,10 +1278,11 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.7.8 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v3.7.9 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
+    ' | gfAlias=' + (GF_ALIAS_ENABLED ? 'ON' : 'OFF') +
     ' | concurrency=' + MT_CONCURRENCY + ' gap=' + MIN_GAP_MS + '~' + (MIN_GAP_MS + GAP_JITTER_MS) + 'ms' +
     ' | cache=sharded-v11 | revision=31 | image=immutable-1y');
 
