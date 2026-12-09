@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v3.7.14 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v3.7.15 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -27,6 +27,9 @@
 //   v3.7.8：summary 含换行时压成单行再拼进 overview（中日文断行直接接上，西文断行补空格，<br> 去掉）。
 //   v3.7.14：演员名归一走自建别名表 actor-aliases.txt（JavDB 有码+无码演员列表提取，规范名=JavDB 显示名）；
 //           未覆盖/歧义名保持原名，结果按演员逐个缓存，拉取失败保持原名、不阻断刮削。
+//   v3.7.15：清洗演员名脏数据：FANZA 括号别名「河北彩花（河北彩伽）」（连混入的广告 JS 一并剔除），
+//           MGS「白鳥麻央 22歳 大学生」(名字+年龄+身份)、多人空格串；按空格拆多人、去年龄/身份/括号备注，
+//           头像与别名归一走干净名，新刮削与老缓存都生效（头像 key 同步迁移）。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -83,6 +86,13 @@ const ALIAS_TTL_MS = 30 * 24 * 3600 * 1000;      // 正结果缓存 30 天
 const ALIAS_NEG_TTL_MS = 7 * 24 * 3600 * 1000;   // 负结果（查不到/歧义）缓存 7 天
 const ALIAS_FAIL_RETRY_MS = 3600 * 1000;         // 拉取失败后 1 小时内不重试
 const ALIAS_TIMEOUT_MS = 30000;                  // 单次拉表超时
+// ---- 演员名清洗（v3.7.15）----
+// 元数据源的 actors 字段常混入非姓名内容，直接当演员名会导致头像/别名匹配失败、显示脏串：
+//   FANZA：括号别名「河北彩花（河北彩伽）」，甚至把整段促销广告 JS/文案混进演员数组；
+//   MGS  ：名字+年龄+身份拼成一串「白鳥麻央 22歳 大学生」，多人则用空格隔开。
+// 清洗：去 ♀ 标记、去括号备注、按空格拆多人、去年龄(N歳/N代)与身份/职业词、丢弃广告 JS/URL 垃圾。
+const ACTOR_ATTR_RE = /(?:[0-9０-９]{1,3}\s*[歳代才]|(?:大学生|女子大生|高校生|女子高生|中学生|小学生|学生|生徒|OL|会社員|公務員|看護師|看護婦|ナース|秘書|教師|先生|医師|保育士|美容師|アナウンサー|営業|モデル|アイドル|客室乗務員|家政婦|メイド|主婦|人妻|熟女|少女|処女|處女|未婚|既婚|現役|自称|巨乳|美乳|貧乳|爆乳|スケベ|ドM|ドS|クーポン|セール|キャンペーン|お得|チェック|閉じる|会場|まで|http|www))/;
+const ACTOR_JUNK_RE = /[{}<>]|\\n|\$\(|function\s*\(|https?:\/\/|\.ready|popup|ajax|\t|[\/\\]/;
 // ==================================================================
 
 const REQ_KEY = 'senplayer_javdb_req_v2';                 // 番号暂存
@@ -636,6 +646,51 @@ function dmmPortrait(url) {
   return s;
 }
 
+// ---------- 演员名清洗（v3.7.15） ----------
+// 把单个原始 actors 串拆成干净艺名数组：去 ♀、去括号备注、按空格拆多人、
+// 去年龄(N歳/N代)与身份/职业词、丢弃广告 JS/URL 垃圾。返回 [] 表示整条是垃圾。
+function cleanActorNames(raw) {
+  let s = String(raw == null ? '' : raw).replace(/[♀♂]/g, '').trim();
+  if (!s || ACTOR_JUNK_RE.test(s)) return [];
+  s = s.replace(/[（(][^）)]*[）)]/g, ' '); // 河北彩花（河北彩伽）-> 河北彩花
+  const out = [];
+  String(s).split(/[\s\u3000]+/).forEach(function (tok) {
+    let t = tok.trim();
+    if (!t) return;
+    t = t.replace(/[0-9０-９]{1,3}\s*[歳代才].*$/, '').trim(); // 白鳥麻央22歳 -> 白鳥麻央
+    if (!t) return;
+    if (ACTOR_ATTR_RE.test(t)) return;     // 身份/职业词整条丢弃
+    if (/[0-9０-９]/.test(t)) return;      // 艺名不含数字
+    if (t.length < 2 || t.length > 10) return;
+    if (out.indexOf(t) < 0) out.push(t);
+  });
+  return out;
+}
+// 清洗整个演员数组（拆多人 + 去重 + 保序）
+function cleanActors(arr) {
+  const out = [];
+  (arr || []).forEach(function (raw) {
+    cleanActorNames(raw).forEach(function (n) { if (out.indexOf(n) < 0) out.push(n); });
+  });
+  return out;
+}
+// 老缓存兼容：清洗 meta.actors，并把 actorImages 的脏名 key 迁到干净名，头像不丢。
+function cleanMetaActors(meta) {
+  if (!meta || !meta.actors) return;
+  const before = meta.actors.slice();
+  meta.actors = cleanActors(before);
+  const imgs = meta.actorImages;
+  if (!imgs || !Object.keys(imgs).length) return;
+  before.forEach(function (raw) {
+    const cleaned = cleanActorNames(raw);
+    if (!cleaned.length) return;
+    const url = imgs[raw];
+    if (!url) return;
+    cleaned.forEach(function (n) { if (!imgs[n]) imgs[n] = url; });
+    if (cleaned.indexOf(raw) < 0) delete imgs[raw];
+  });
+}
+
 // MetaTube MovieInfo -> 脚本内部 meta（字段与 buildEntity 对齐）
 function mapMovieInfo(m, code) {
   const pick = function (arr) {
@@ -656,7 +711,7 @@ function mapMovieInfo(m, code) {
     releaseDate: String(m.release_date || '').slice(0, 10),
     rating: score,                       // MetaTube score 是 5 分制，buildEntity 里换算为 10 分制
     ratingCount: 0,
-    actors: pick(m.actors),
+    actors: cleanActors(m.actors),           // v3.7.15：从源头清洗脏演员名
     categories: pick(m.genres),
     studio: String(m.maker || '').trim(),
     series: String(m.series || '').trim(),
@@ -1063,8 +1118,12 @@ function handleResponse() {
   let emitted = false, translating = false;
   const finalize = function () {
     if (emitted || translating) return;
-    // v3.7.9：组装实体前先做演员名归一（新鲜刮削与缓存命中都覆盖），失败保持原名。
-    const afterTranslate = function () { attachAliasMaps(metas, function () { emit(); }); };
+    // v3.7.15：组装实体前清洗演员名脏数据（新鲜刮削与缓存命中都覆盖，幂等）。
+    // v3.7.9：随后做演员名归一，失败保持原名。
+    const afterTranslate = function () {
+      Object.keys(metas || {}).forEach(function (k) { cleanMetaActors(metas[k]); });
+      attachAliasMaps(metas, function () { emit(); });
+    };
     if (!DEEPL_ENABLED || _deeplDisabled) return afterTranslate();
     translating = true;
     translateMetas(metas, function () { afterTranslate(); });
@@ -1216,7 +1275,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.7.14 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v3.7.15 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
