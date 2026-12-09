@@ -1,7 +1,19 @@
-# Senplayer-AVScrape v3.9.0 — MetaTube 源（翻译默认关闭）
+# Senplayer-AVScrape v4.0.0 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
 
 > **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v3.8.1 起未改 lplugin 规则，只覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
+
+## v4.0.0：JavDB 兜底源（MetaTube 全部源无结果时）
+
+当 MetaTube 所有源都搜不到某番号时，自动改用 **JavDB 网页抓取**兜底，避免番号刮不出来：
+
+- **触发时机**：① 自动刮削 `fetchMetaTube` 全部搜索词都无结果；② 手动匹配 `manualSearchSources` 无精确源。MetaTube 有结果时不触发，完全走原逻辑。
+- **抓取链路**：`/search?q=<番号>` 找到详情页 → `/v/<slug>` 解析标题、番號校验、片商/系列/导演、演员、类别、评分、时长、封面、竖版缩略图、samples 预览图。解析成与 `mapMovieInfo` 对齐的 meta，复用 `buildEntity`，标题/简介/演员分组规则一致。
+- **手动匹配呈现**：兜底源作为一个 `[JavDB]` 候选出现在搜索列表里（与 MetaTube 各源并列），点选后按 JavDB 详情生成实体。
+- **域名与稳健性**：`javdb.com` 主站、`javdb582.com` 镜像轮换；匿名抓取（不带 Cookie，兜底请求量极小）；登录墙/风控页自动跳过；结果按番号分片缓存，重复刮削不重复抓。
+- **放行**：JavDB 也搜不到或撞登录墙时，与原逻辑一致放行，不影响正常影片。
+
+桩测试：JavDB 兜底 10/10、自动刮削兜底 4/4、多源 15/15，全部通过。
 
 ## v3.9.0：手动匹配列出全部源供选择
 
