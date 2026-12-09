@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v3.7.13 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v3.7.14 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -37,7 +37,7 @@
 //   v3.7.10：归一汇总日志每次必打（全部命中缓存时也打印 cached/renamed/pending），便于确认归一已运行。
 //   v3.7.11：去掉成功拉索引的 24 小时节流（有未缓存演员就拉一次，失败仍 1 小时内不重试）；
 //           改名/未命中逐个打印 gf alias 日志。
-//   v3.7.13：演员名归一改拉自建别名表 actor-aliases.txt（JavDB 有码+无码演员列表提取，
+//   v3.7.14：演员名归一改拉自建别名表 actor-aliases.txt（JavDB 有码+无码演员列表提取，
 //           规范名=JavDB 显示名），Gfriends 直查停用；未覆盖/歧义名保持原名，缓存键换 alias_ 前缀。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
@@ -79,7 +79,7 @@ const DEEPL_BATCH = 50;               // 单次请求最多文本条数（DeepL 
 const DEEPL_CONCURRENCY = 3;          // 同时发出的 DeepL 请求数（避免免费账户 429）
 const DEEPL_MIN_GAP_MS = 120;         // 相邻 DeepL 请求最小间隔
 const DEEPL_TIMEOUT_MS = 15000;       // 单次翻译超时
-// ---- 演员名归一（v3.7.13，自建别名表） ----
+// ---- 演员名归一（v3.7.14，自建别名表） ----
 // 同一演员的不同名字（曾用名/日文原名等）统一显示为自建表中的规范名（JavDB 显示名，中文名）。
 // 别名表 actor-aliases.txt 与插件同仓库（JavDB 有码+无码演员列表批量提取，一行一个演员、
 // 第一个为规范名、后面别名 = 分隔）；只要出现未缓存演员就拉一次表（单次执行只拉一次，
@@ -88,8 +88,8 @@ const DEEPL_TIMEOUT_MS = 15000;       // 单次翻译超时
 // 表里没有的演员、以及同名对应多个规范名的歧义名，保持原名不归一。
 const ALIAS_ENABLED = true;           // 演员名归一开关
 const ALIAS_TABLE_URLS = [            // 别名表地址：jsdelivr 镜像优先，raw 兜底
-  'https://cdn.jsdelivr.net/gh/zhuangef/mono@master/actor-aliases.txt',
-  'https://raw.githubusercontent.com/zhuangef/mono/master/actor-aliases.txt'
+  'https://raw.githubusercontent.com/zhuangef/mono/master/actor-aliases.txt',
+  'https://cdn.jsdelivr.net/gh/zhuangef/mono@master/actor-aliases.txt'
 ];
 const ALIAS_TTL_MS = 30 * 24 * 3600 * 1000;      // 正结果缓存 30 天
 const ALIAS_NEG_TTL_MS = 7 * 24 * 3600 * 1000;   // 负结果（查不到/歧义）缓存 7 天
@@ -104,7 +104,7 @@ const CACHE_PREFIX = 'smt_v11_';                          // 影片缓存: smt_v
 const CACHE_INDEX_KEY = 'smt_v11_index';                  // 索引: 仅存番号字符串数组（很小）
 const ACTOR_PREFIX = 'smta_v11_';                         // 演员头像缓存: smta_v11_<演员名>
 const ACTOR_INDEX_KEY = 'smta_v11_index';                 // 演员索引: 演员名数组（很小）
-const ALIAS_PREFIX = 'alias2_';                            // 演员名归一缓存: alias_<原名> -> {name, ts}（旧 gf_alias_ 为 Gfriends 结果，不再使用）
+const ALIAS_PREFIX = 'alias3_';                            // 演员名归一缓存: alias_<原名> -> {name, ts}（旧 gf_alias_ 为 Gfriends 结果，不再使用）
 const ALIAS_INDEX_KEY = 'alias_index';                    // 归一缓存索引: 原名数组（清缓存用）
 const ALIAS_STATE_KEY = 'alias_state_v1';                 // 别名表拉取状态 {okAt, failAt}
 const OLD_CACHE_KEY = 'senplayer_metatube_cache_v10';     // 旧大对象缓存（一次性迁移后删除）
@@ -359,7 +359,7 @@ function actorSet(name, url) {
   const idx = storeRead(ACTOR_INDEX_KEY) || [];
   if (idx.indexOf(name) < 0) { idx.push(name); storeWrite(ACTOR_INDEX_KEY, idx); }
 }
-// ============ 演员名归一（v3.7.13，自建别名表 actor-aliases.txt） ============
+// ============ 演员名归一（v3.7.14，自建别名表 actor-aliases.txt） ============
 // 表格式：一行一个演员，第一个为规范名（JavDB 显示名），后面为别名（=分隔），# 开头为注释。
 // 同名对应多个规范名（歧义）保持原名不归一；表里没有的演员保持原名。
 function aliasGet(name) {
@@ -1229,7 +1229,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.7.13 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v3.7.14 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
