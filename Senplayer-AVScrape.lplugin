@@ -1,5 +1,5 @@
 #!name=Senplayer-AVScrape (AV番号刮削)
-#!desc=用 MetaTube Server API 刮削番号：自动刮削(match/batch)+手动匹配(search+media/batch，列出全部精确源供选择)，非番号放行不影响正常影片；标题=番号+标题+分类，简介=片商；系列；简介：summary单行；番号精确过滤、竖版海报、javbus 防盗链换源；演员名清洗（FANZA括号别名/MGS年龄身份串/广告垃圾）+归一（JavDB 显示名）；翻译默认关闭不上传；图片落盘 SenPlayer。
+#!desc=用 MetaTube Server API 刮削番号（搜不到时 JavDB 网页兜底）：自动刮削(match/batch)+手动匹配(search+media/batch，列出全部精确源供选择)，非番号放行不影响正常影片；标题=番号+标题+分类，简介=片商；系列；简介：summary单行；番号精确过滤、竖版海报、javbus 防盗链换源；演员名清洗（FANZA括号别名/MGS年龄身份串/广告垃圾）+归一（JavDB 显示名）；翻译默认关闭不上传；图片落盘 SenPlayer。
 #!author=Muse
 #!icon=https://raw.githubusercontent.com/Loon0x00/loon/main/icon.png
 #!homepage=https://javdb.com/javdb-cookie/status
