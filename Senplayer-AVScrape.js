@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v3.7.16 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v3.8.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -33,6 +33,10 @@
 //   v3.7.16：MGS 身份词改为以年龄锚点截断，不再依赖身份词表穷举：
 //           「瀧本雫葉さん 27歳 AV女優」->「瀧本雫葉さん」（AV女優/OL 等身份在年龄后一律丢弃），
 //           前导 tab 一并归一；多人串(不带年龄)仍按空格逐个拆。
+//   v3.8.0：新增「手动匹配」单番号重新刮削：拦截 search + media/batch 两个端点，
+//           仅当搜索词是番号(严格识别)时用 MetaTube 结果替换；非番号关键词原样放行、不影响正常影片。
+//           media/batch 用 search 阶段写入的 伪id->番号 映射找回番号、生成 transportVersion 2 实体。
+//           lplugin 需重新导入（新增 AVScrape-Search/MediaReq/MediaResp 三条规则）。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -110,6 +114,9 @@ const ALIAS_INDEX_KEY = 'alias_index';                    // 归一缓存索引:
 const ALIAS_STATE_KEY = 'alias_state_v1';                 // 别名表拉取状态 {okAt, failAt}
 const OLD_CACHE_KEY = 'senplayer_metatube_cache_v10';     // 旧大对象缓存（一次性迁移后删除）
 const OLD_ACTOR_KEY = 'senplayer_metatube_actor_v1';
+const MANUAL_ID_KEY = 'avs_manual_id_v1_';                // 手动匹配伪 id -> 番号：{code, lang, ts}
+const MANUAL_ID_INDEX = 'avs_manual_id_v1_index';         // 手动匹配伪 id 索引（清缓存用）
+const MANUAL_TTL_MS = 24 * 3600 * 1000;                   // 伪 id 映射有效期 24h
 const CACHE_TTL_MS = 30 * 24 * 3600 * 1000;
 const WATCHDOG_MS = 108000;
 const NEW_BASE = 'https://javdb.com/javdb-cookie';        // 控制页入口（javdb 永久域名，Safari 可打开）
@@ -1030,6 +1037,191 @@ function buildEntity(meta, item) {
   return { entityKey: entityKey, item: entityItem, cast: cast, crew: crew, images: images };
 }
 
+// ============ 手动匹配：单番号重新刮削（v3.8.0） ============
+// SenPlayer 手动匹配走两个独立端点，与自动刮削的 match/batch 不同：
+//   1) GET  /api/scrape/v1/search?query=<名称>...   -> 搜索结果列表
+//   2) POST /api/scrape/v1/media/batch  {items:[{id:<providerId>}]} -> 实体详情
+// 只在 query 是「番号」时接管：search 用 MetaTube 结果替换；media/batch 用伪 id 映射
+// 找回番号、生成实体。非番号关键词、未映射的 id 一律原样放行，不影响正常影片。
+// 新版响应为 transportVersion 2：components 是 hash->内容 的字典、图片用 identity/sources。
+
+// 严格番号识别：单 token、含数字、标准连字符番号(可多段)或短 字母+数字；
+// 普通片名(含空格)与「片名-年份」放行（见文件末尾自测）。
+function manualCodeFromQuery(query) {
+  let s = String(query == null ? '' : query).trim().toUpperCase();
+  if (!s) return null;
+  let norm = s.replace(/[\s._]+/g, '-').replace(/-+/g, '-').replace(/^-+|-+$/g, '');
+  if (!norm || norm.length > 24) return null;
+  if (!/\d/.test(norm)) return null;
+  if (/^[A-Z]{3,12}-(?:19|20)\d{2}$/.test(norm)) return null; // Shinjuku-2009 之类
+  const hasDash = norm.indexOf('-') >= 0;
+  const compact = /^[A-Z]{2,8}\d{2,6}$/.test(norm);
+  if (!hasDash && !compact) return null;
+  const code = normalizeCode(norm);
+  if (!code) return null;
+  return { code: code, raw: norm };
+}
+// 取 meta：优先缓存，否则刮削并写缓存；统一清洗演员名 + 归一后回调。
+function manualGetMeta(code, cb) {
+  const hit = movieGet(code);
+  const use = function (meta) {
+    if (!meta) return cb(null);
+    cleanMetaActors(meta);
+    attachAliasMaps({ _m: meta }, function () { cb(meta); });
+  };
+  if (hit) return use(hit);
+  fetchMetaTube(code, code, function (meta, status) {
+    if (meta) movieSet(code, meta);
+    use(meta);
+  });
+}
+// 40 位十六进制 revision（确定性，供 v2 components 引用）
+function revisionHash(s) {
+  let out = '', h = 2166136261;
+  const str = String(s || '');
+  for (let pass = 0; pass < 5; pass++) {
+    for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i) + pass; h = Math.imul(h, 16777619) >>> 0; }
+    out += ('00000000' + h.toString(16)).slice(-8);
+  }
+  return out.slice(0, 40);
+}
+// buildEntity 的旧图片 {$tmdb:[path,size]} -> transportVersion 2 的 identity/sources 对象
+function tmdbToV2(img) {
+  if (!img || !img.$tmdb || !img.$tmdb[0]) return null;
+  const path = img.$tmdb[0], size = img.$tmdb[1] || 'w780';
+  return {
+    schemaVersion: 1, identity: 'tmdb:' + path, revision: '', scope: 'public:tmdb',
+    variant: size + ':source', category: 'artwork', policy: 'single',
+    sources: [{ role: 'primary', kind: 'http', base: 'absolute', url: 'https://image.tmdb.org/t/p/' + size + path }]
+  };
+}
+// GET /api/scrape/v1/search：番号 -> 用 MetaTube 结果替换；非番号原样放行。
+function handleManualSearch() {
+  const resp = parseJSON(($response && $response.body) || '');
+  if (!resp || !resp.data) return $done({});
+  const url = String(($request && $request.url) || '');
+  const qm = url.match(/[?&]query=([^&]+)/);
+  let query = '';
+  if (qm) { try { query = decodeURIComponent(qm[1].replace(/\+/g, ' ')); } catch (e) { query = qm[1]; } }
+  const lm = url.match(/[?&]language=([^&]+)/);
+  const lang = lm ? decodeURIComponent(lm[1]) : 'zh-CN';
+  const found = manualCodeFromQuery(query);
+  if (!found) { log('manual search passthrough (non-code) q=' + query); return $done({}); }
+  const code = found.code;
+  log('manual search code=' + code + ' q=' + query);
+  manualGetMeta(code, function (meta) {
+    if (!meta) { log('manual search meta miss ' + code + ' -> passthrough'); return $done({}); }
+    const built = buildEntity(meta, { language: lang });
+    const imgs = built.images || {};
+    const fakeId = 900000000 + hashNum(code, 90000000);
+    const result = {
+      provider: 'tmdb', providerId: String(fakeId), type: 'movie', language: lang,
+      title: built.item.title, originalTitle: built.item.originalTitle,
+      overview: built.item.overview, releaseDate: built.item.releaseDate, year: built.item.year,
+      images: {
+        poster: tmdbToV2(imgs.poster), backdrop: tmdbToV2(imgs.backdrop),
+        posterDetail: tmdbToV2(imgs.posterDetail), backdropDetail: tmdbToV2(imgs.backdropDetail)
+      },
+      revision: 2, popularity: built.item.popularity || 0,
+      voteAverage: built.item.voteAverage || 0, voteCount: built.item.voteCount || 0,
+      genres: built.item.genres || [], keywords: built.item.keywords || [], mediaId: fakeId
+    };
+    // 记下 伪id -> 番号 映射，供 media/batch 找回
+    const id = String(fakeId);
+    storeWrite(MANUAL_ID_KEY + id, { code: code, lang: lang, ts: Date.now() });
+    const idx = storeRead(MANUAL_ID_INDEX) || [];
+    if (idx.indexOf(id) < 0) { idx.push(id); if (idx.length > 200) idx.shift(); storeWrite(MANUAL_ID_INDEX, idx); }
+    if (!Array.isArray(resp.data.results)) resp.data.results = [];
+    resp.data.results = [result];
+    resp.data.totalResults = 1; resp.data.totalPages = 1; resp.data.page = 1;
+    log('manual search replaced ' + code + ' -> id=' + id);
+    $done({ body: JSON.stringify(resp) });
+  });
+}
+// POST /api/scrape/v1/media/batch：只替换命中「伪id映射」的实体；其他 id 原样保留。
+function handleManualMedia() {
+  const resp = parseJSON(($response && $response.body) || '');
+  if (!resp || !resp.data) return $done({});
+  // 优先从当前 response 阶段的 request 读 items；读不到时用 request 阶段暂存的 ids 兜底。
+  let req = parseJSON(($request && $request.body) || '');
+  let items = (req && Array.isArray(req.items)) ? req.items : null;
+  if (!items) {
+    const stash = storeRead(MANUAL_ID_INDEX + '_req');
+    items = (stash && Array.isArray(stash.ids)) ? stash.ids.map(function (id) { return { id: id }; }) : [];
+  }
+  const hits = {};
+  items.forEach(function (it) {
+    if (!it || !it.id) return;
+    const rec = storeRead(MANUAL_ID_KEY + String(it.id));
+    if (rec && rec.code && (Date.now() - (rec.ts || 0) < MANUAL_TTL_MS)) hits[String(it.id)] = rec;
+  });
+  const ids = Object.keys(hits);
+  if (!ids.length) { log('manual media passthrough (no mapped id)'); return $done({}); }
+  const codes = [];
+  ids.forEach(function (id) { if (codes.indexOf(hits[id].code) < 0) codes.push(hits[id].code); });
+  const metas = {};
+  let left = codes.length, emitted = false;
+  const assemble = function () {
+    if (emitted) return;
+    emitted = true;
+    const data = resp.data;
+    if (!data.entities || typeof data.entities !== 'object' || Array.isArray(data.entities)) data.entities = {};
+    if (!data.components || typeof data.components !== 'object' || Array.isArray(data.components)) data.components = {};
+    if (!Array.isArray(data.results)) data.results = [];
+    let replaced = 0;
+    ids.forEach(function (id) {
+      const rec = hits[id], meta = metas[rec.code];
+      if (!meta) return;
+      const built = buildEntity(meta, { language: rec.lang || 'zh-CN' });
+      const imgs = built.images || {};
+      const images = {
+        poster: tmdbToV2(imgs.poster), backdrop: tmdbToV2(imgs.backdrop),
+        posterDetail: tmdbToV2(imgs.posterDetail), backdropDetail: tmdbToV2(imgs.backdropDetail),
+        logo: null, logoDetail: null,
+        backdrops: (imgs.backdrops || []).map(function (b) {
+          return { detail: tmdbToV2(b.detail), width: 1280, height: 720, aspectRatio: 1.778 };
+        })
+      };
+      const cast = (built.cast || []).map(function (c) {
+        return { id: c.id, name: c.name, character: c.character || '', image: tmdbToV2(c.image), order: c.order || 0 };
+      });
+      const crew = (built.crew || []).map(function (c) {
+        return { id: c.id, name: c.name, job: c.job, department: c.department, image: null };
+      });
+      const castRev = revisionHash(rec.code + '|cast');
+      const crewRev = revisionHash(rec.code + '|crew');
+      const imgRev = revisionHash(rec.code + '|images');
+      data.entities[built.entityKey] = {
+        item: built.item,
+        components: [
+          { name: 'cast', revision: castRev }, { name: 'crew', revision: crewRev }, { name: 'images', revision: imgRev }
+        ]
+      };
+      data.components[castRev] = cast; data.components[crewRev] = crew; data.components[imgRev] = images;
+      let result = null;
+      for (let i = 0; i < data.results.length; i++) {
+        if (String(data.results[i] && data.results[i].id) === id) { result = data.results[i]; break; }
+      }
+      if (!result) { result = { id: id }; data.results.push(result); }
+      result.entityKey = built.entityKey;
+      if (!result.cache) result.cache = { state: 'miss' };
+      replaced++;
+    });
+    if (!replaced) { log('manual media no replacement'); return $done({}); }
+    data.transportVersion = 2;
+    log('manual media replaced=' + replaced + ' entities=' + Object.keys(data.entities).length);
+    $done({ body: JSON.stringify(resp) });
+  };
+  later(function () { if (!emitted) { try { assemble(); } catch (e) { log('manual media error ' + e); $done({}); } } }, WATCHDOG_MS);
+  codes.forEach(function (code) {
+    manualGetMeta(code, function (meta) {
+      metas[code] = meta;
+      left--;
+      if (left <= 0) assemble();
+    });
+  });
+}
+
 // ============ 主流程 ============
 function handleImage() {
   const url = ($request && $request.url) || '';
@@ -1274,8 +1466,13 @@ function handleClearCache() {
   storeDelete(OLD_CACHE_KEY);
   storeDelete(OLD_ACTOR_KEY);
   storeDelete(REQ_KEY);
+  // 手动匹配的 伪id->番号 映射一并清掉
+  const manualIdx = storeRead(MANUAL_ID_INDEX) || [];
+  manualIdx.forEach(function (id) { try { $persistentStore.write('', MANUAL_ID_KEY + id); } catch (e) {} });
+  storeDelete(MANUAL_ID_INDEX);
+  storeDelete(MANUAL_ID_INDEX + '_req');
   storeDelete('smt_v11_migrated');
-  log('cache cleared (movie/actor shards + index + stash)');
+  log('cache cleared (movie/actor shards + index + stash + manual ids)');
   return $done({ response: { status: 200,
     headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
     body: '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"></head>' +
@@ -1285,7 +1482,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.7.16 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v3.8.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
@@ -1296,9 +1493,13 @@ log('v3.7.16 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + '
 // ============ 顶层分发 ============
 const reqUrl = String(($request && $request.url) || '');
 const hasResp = !(typeof $response === 'undefined' || !$response || typeof $response.body === 'undefined');
+const _hitHost = (reqUrl.match(/^https?:\/\/([^/?#]+)/i) || [null, '?'])[1];
+const isManualSearch = reqUrl.indexOf('/api/scrape/v1/search') >= 0;
+const isManualMedia = reqUrl.indexOf('/api/scrape/v1/media/batch') >= 0;
 if (reqUrl.indexOf('/api/scrape/v1/match/batch') >= 0) {
-  const _hitHost = (reqUrl.match(/^https?:\/\/([^/?#]+)/i) || [null, '?'])[1];
   log('match/batch HIT | node=' + _hitHost + ' | stage=' + (hasResp ? 'response' : 'request'));
+} else if (isManualSearch || isManualMedia) {
+  log((isManualSearch ? 'manual search' : 'manual media') + ' HIT | node=' + _hitHost + ' | stage=' + (hasResp ? 'response' : 'request'));
 }
 const _cm = reqUrl.match(/\/javdb-cookie\/(status|clear)/);
 const ctrlPath = _cm ? _cm[1] : '';
@@ -1308,6 +1509,19 @@ if (ctrlPath === 'status') {
   handleClearCache();
 } else if (reqUrl.indexOf('image.tmdb.org') >= 0) {
   handleImage();
+} else if (isManualSearch) {
+  if (hasResp) handleManualSearch(); else $done({});
+} else if (isManualMedia) {
+  if (hasResp) {
+    handleManualMedia();
+  } else {
+    // request 阶段暂存 items 的 id，供 response 阶段 $request.body 读不到时兜底
+    const req = parseJSON(($request && $request.body) || '');
+    const items = (req && Array.isArray(req.items)) ? req.items : [];
+    const ids = items.map(function (it) { return it && it.id; }).filter(function (x) { return x != null; });
+    storeWrite(MANUAL_ID_INDEX + '_req', { ts: Date.now(), ids: ids });
+    $done({});
+  }
 } else if (!hasResp) {
   handleRequest();
 } else {
