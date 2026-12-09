@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v3.9.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.0.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -44,6 +44,11 @@
 //   v3.9.0：手动匹配搜索改为列出 MetaTube 全部精确源（FANZA/MGS/JAV321/JavBus…）供选择，
 //           每个源独立伪 id = hash(番号|provider|源id)，标题带 [源名] 标记；点击后用选中源
 //           拉详情生成实体，entityKey 直接用该伪 id（与 results[0].id 一致）。非番号/无精确源放行。
+//   v4.0.0：新增 JavDB 网页兜底源。MetaTube 全部源都搜不到番号时（自动刮削 fetchMetaTube 的
+//           notfound 分支、手动匹配 manualSearchSources 无精确源），改用 JavDB 匿名网页抓取
+//           （/search 找详情 -> /v/<slug> 解析标题/演员/封面/预览/片商/评分），解析成与 mapMovieInfo
+//           对齐的 meta 后走原有 buildEntity。两域名(javdb.com/javdb582.com)轮换、结果按番号缓存。
+//           兜底请求量极小，不引入 Cookie 捕获。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -803,7 +808,14 @@ function fetchMetaTube(code, raw, cb) {
   const addTerm = function (t) { if (t && terms.indexOf(t) < 0) terms.push(t); };
   addTerm(raw); addTerm(code);
   const doSearch = function (idx) {
-    if (idx >= terms.length) return cb(null, 'notfound');
+    // v4.0.0：MetaTube 全部源都无结果时，改搜 JavDB 兜底（匿名网页抓取，请求量极小）。
+    if (idx >= terms.length) {
+      log('metatube all sources empty ' + code + ' -> javdb fallback');
+      return fetchJavDBFallback(code, (terms[0] || code), function (meta) {
+        if (meta) movieSet(code, meta); // 按番号缓存，JavDB 兜底结果同样复用
+        cb(meta, meta ? 'javdb' : 'notfound');
+      });
+    }
     const term = terms[idx];
     let q = '/v1/movies/search?q=' + encodeURIComponent(term) + '&fallback=' + (MT_FALLBACK ? 'true' : 'false');
     if (MT_PROVIDER) q += '&provider=' + encodeURIComponent(MT_PROVIDER);
@@ -1100,10 +1112,23 @@ function manualGetMeta(code, cb) {
 }
 // v3.9.0：按番号拉 MetaTube 搜索到的「全部精确源」，不去详情、不设 provider 限制，供手动匹配列表选择。
 // cb(sources) — sources: [{provider, sid, title, releaseDate, cover, thumb, home}]；番号无精确源时 cb([])。
+// v4.0.0：MetaTube 无精确源时，用 JavDB 兜底，包装成一个 provider='JavDB' 的候选源。
+function jdbFallbackSource(code, cb) {
+  log('manual sources -> javdb fallback ' + code);
+  fetchJavDBFallback(code, code, function (meta) {
+    if (!meta) return cb([]);
+    movieSet(code, meta); // 搜索阶段已抓到，media/batch 直接复用，避免二次抓取
+    cb([{
+      provider: 'JavDB', sid: meta.slug || code, title: meta.title || code,
+      releaseDate: meta.releaseDate || '', score: meta.rating,
+      cover: meta.cover || '', thumb: meta.posterThumb || '', home: meta.detailUrl || ''
+    }]);
+  });
+}
 function manualSearchSources(code, cb) {
   const q = '/v1/movies/search?q=' + encodeURIComponent(code) + '&fallback=true';
   getJSON(q, function (status, obj) {
-    if (status !== 200 || !obj) { log('manual sources search failed ' + code + ' status=' + status); return cb([]); }
+    if (status !== 200 || !obj) { log('manual sources search failed ' + code + ' status=' + status); return jdbFallbackSource(code, cb); }
     let list = Array.isArray(obj.data) ? obj.data : (obj.data && Array.isArray(obj.data.results) ? obj.data.results : []);
     // 只留番号精确匹配的源（避免 fallback 混入别的番号，如搜 ONED-314 混进 NHDTC-01401）。
     list = list.filter(function (x) { return x && x.provider && x.id && normalizeCode(x.number) === code; });
@@ -1123,6 +1148,7 @@ function manualSearchSources(code, cb) {
       });
     });
     log('manual sources ' + code + ' -> ' + sources.length + ' exact source(s)');
+    if (!sources.length) return jdbFallbackSource(code, cb);
     cb(sources);
   });
 }
@@ -1140,7 +1166,8 @@ function manualSourceId(code, provider, sid) {
 }
 // v3.9.0：按用户选中的源拉详情（绕过 fetchMetaTube 的「取首个源」），严格校验番号后回调 meta。
 function manualGetMetaFromSource(code, provider, sid, cb) {
-  let m = movieGet(code + '|' + provider + '|' + sid);
+  // v4.0.0：JavDB 兜底源优先复用搜索阶段缓存（movieGet(code)），无缓存再抓网页。
+  let m = (provider === 'JavDB') ? movieGet(code) : movieGet(code + '|' + provider + '|' + sid);
   const use = function (meta) {
     if (!meta) return cb(null);
     if (normalizeCode(meta.code) !== code) { log('manual src meta mismatch ' + code + '/' + provider + ' -> ' + meta.code); return cb(null); }
@@ -1148,6 +1175,12 @@ function manualGetMetaFromSource(code, provider, sid, cb) {
     attachAliasMaps({ _m: meta }, function () { cb(meta); });
   };
   if (m) return use(m);
+  if (provider === 'JavDB') {
+    return fetchJavDBFallback(code, code, function (meta) {
+      if (meta) movieSet(code, meta);
+      use(meta);
+    });
+  }
   getJSON('/v1/movies/' + encodeURIComponent(provider) + '/' + encodeURIComponent(sid) + '?lazy=false', function (st, obj) {
     if (st !== 200 || !obj || !obj.data) { log('manual src detail fail ' + code + '/' + provider); return cb(null); }
     const meta = mapMovieInfo(obj.data, code);
@@ -1161,6 +1194,222 @@ function manualGetMetaFromSource(code, provider, sid, cb) {
     use(meta);
   });
 }
+
+// ============ JavDB HTML 兜底源（v4.0.0） ============
+// 当 MetaTube 全部源都搜不到时，改用 JavDB 网页抓取作为兜底。
+// 从旧版 v2.17 移植精简解析链路（匿名、不带 Cookie；兜底请求量极小，两域名轮换）。
+// 复用本脚本的 normalizeCode / later / log / MIN_GAP_MS。函数统一 jdb 前缀避免冲突。
+const JDB_BASES = ['https://javdb.com', 'https://javdb582.com']; // 主站优先，镜像兜底
+const JDB_UA = 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1';
+function jdbUnescape(s) {
+  return String(s || '')
+    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, ' ');
+}
+function jdbStrip(text) {
+  return jdbUnescape(String(text || '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|span|a|strong)>/gi, '\n')
+    .replace(/<[^>]+>/g, ''));
+}
+function jdbTitle(text) {
+  const m = String(text || '').match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  return m ? jdbUnescape(m[1].replace(/<[^>]+>/g, '')).trim() : '';
+}
+function jdbAbs(u) {
+  u = jdbUnescape(String(u || '')).trim();
+  if (!u) return '';
+  if (/^https?:\/\//i.test(u)) return u;
+  if (u.indexOf('//') === 0) return 'https:' + u;
+  if (u.charAt(0) === '/') return JDB_BASES[0] + u;
+  return u;
+}
+function jdbVariants(code, raw) {
+  const set = {};
+  const add = function (v) { if (v) { set[v] = 1; set[v.replace(/-/g, '')] = 1; } };
+  add(code); add(raw);
+  const m = code.match(/^(.*?)(\d+)$/);
+  if (m && m[2].length <= 4) add(m[1] + m[2].padStart(4, '0'));
+  const fc = code.match(/^FC2-(\d+)$/);
+  if (fc) { add('FC2-PPV-' + fc[1]); add(fc[1]); }
+  return Object.keys(set);
+}
+function jdbFindDetail(searchHtml, code, raw, base) {
+  const variants = jdbVariants(code, raw);
+  const re = /href=["'](\/v\/[A-Za-z0-9]+)["']/g;
+  const matches = [];
+  let m;
+  while ((m = re.exec(searchHtml)) !== null) matches.push({ path: m[1], index: m.index });
+  for (let i = 0; i < matches.length; i++) {
+    const end = i + 1 < matches.length ? matches[i + 1].index : searchHtml.length;
+    const chunk = searchHtml.slice(matches[i].index, end);
+    const plain = jdbUnescape(chunk.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, '').toUpperCase();
+    for (let j = 0; j < variants.length; j++) {
+      if (plain.indexOf(variants[j]) >= 0) return (base || JDB_BASES[0]) + matches[i].path;
+    }
+  }
+  return null;
+}
+function jdbExtractCover(html) {
+  const s = String(html || '');
+  let m = s.match(/property=["']og:image["'][^>]*content=["']([^"']+)["']/i)
+    || s.match(/content=["']([^"']+)["'][^>]*property=["']og:image["']/i);
+  if (m && m[1]) return jdbAbs(m[1]);
+  const imgRe = /<img\b[^>]*>/gi;
+  let tag, fb = '';
+  while ((tag = imgRe.exec(s)) !== null) {
+    const um = tag[0].match(/(?:data-src|src)=["']([^"']+)["']/i);
+    if (!um) continue;
+    const url = jdbAbs(um[1]);
+    if (/video-cover/i.test(tag[0])) return url;
+    if (!fb && /(pics\.dmm\.co\.jp|dmm\.co\.jp|\/covers?\/|javdb)/i.test(url) && !/(logo|avatar|icon|sprite)/i.test(url)) fb = url;
+  }
+  return fb;
+}
+function jdbThumb(url) { return url && url.indexOf('/covers/') >= 0 ? url.replace('/covers/', '/thumbs/') : null; }
+function jdbSearchThumb(searchHtml, detailUrl) {
+  const pm = String(detailUrl).match(/\/v\/[A-Za-z0-9]+/);
+  if (!pm) return '';
+  const idx = searchHtml.indexOf(pm[0]);
+  if (idx < 0) return '';
+  const after = searchHtml.slice(idx, idx + 1200).match(/<img[^>]+(?:data-src|src)=["']([^"']+)["']/i);
+  if (after) return jdbAbs(after[1]);
+  const before = searchHtml.slice(Math.max(0, idx - 1200), idx);
+  const imgs = before.match(/<img[^>]+(?:data-src|src)=["']([^"']+)["']/gi);
+  if (!imgs || !imgs.length) return '';
+  const last = imgs[imgs.length - 1].match(/(?:data-src|src)=["']([^"']+)["']/i);
+  return last ? jdbAbs(last[1]) : '';
+}
+function jdbPreviews(html) {
+  const found = {};
+  const re = /(https?:\/\/[^\s"']+?\/samples\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+_[sl]_(\d+)\.jpg)/gi;
+  let m;
+  while ((m = re.exec(html))) found[parseInt(m[2], 10)] = m[1].replace(/_s_(\d+)\.jpg/i, '_l_$1.jpg');
+  return Object.keys(found).sort(function (a, b) { return a - b; }).map(function (k) { return found[k]; });
+}
+function jdbActorImages(html, cover) {
+  const images = {};
+  const hm = cover && cover.match(/^https?:\/\/[^/]+/i);
+  const host = hm ? hm[0] : 'https://c0.jdbstatic.com';
+  const re = /<a[^>]+href=["'][^"']*\/actors\/([A-Za-z0-9_-]+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let m;
+  while ((m = re.exec(html))) {
+    const name = jdbStrip(m[2]);
+    const slug = m[1];
+    if (name && slug.length >= 2 && !images[name]) images[name] = host + '/avatars/' + slug.slice(0, 2).toLowerCase() + '/' + slug + '.jpg';
+  }
+  return images;
+}
+const JDB_LABELS = ['番號', '番号', '日期', '片商', '製作商', '制作商', '發行商', '发行商', '發行', '演員', '演员', '類別', '类别', '評分', '评分', '導演', '导演', '系列', '時長', '时长'];
+function jdbPanelFields(html) {
+  const fields = {};
+  const re = /<div[^>]*class=["'][^"']*panel-block[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi;
+  let m;
+  while ((m = re.exec(String(html || ''))) !== null) {
+    const chunk = m[1];
+    const sm = chunk.match(/<strong[^>]*>([\s\S]*?)<\/strong>/i);
+    if (!sm) continue;
+    const label = jdbStrip(sm[1]).replace(/[:：\s]+$/g, '').trim();
+    const valueHtml = chunk.slice(sm.index + sm[0].length);
+    const links = [];
+    const aRe = /<a\b[^>]*>([\s\S]*?)<\/a>/gi;
+    let am;
+    while ((am = aRe.exec(valueHtml)) !== null) { const n = jdbStrip(am[1]).trim(); if (n) links.push(n); }
+    fields[label] = { value: jdbStrip(valueHtml).replace(/\s+/g, ' ').trim(), links: links };
+  }
+  return fields;
+}
+function jdbPanelValue(fields, labels) { for (let i = 0; i < labels.length; i++) { const f = fields[labels[i]]; if (f && f.value) return f.value; } return ''; }
+function jdbPanelList(fields, labels) {
+  for (let i = 0; i < labels.length; i++) { const f = fields[labels[i]]; if (f) return f.links.length ? f.links : String(f.value || '').split(/[\s,、/]+/).filter(Boolean); }
+  return [];
+}
+function jdbParseDetail(html, code, detailUrl) {
+  let title = jdbTitle(html).replace(/\s*\|\s*JavDB.*$/i, '').trim();
+  if (!title) { const h = String(html || '').match(/<h2[^>]*>([\s\S]*?)<\/h2>/i); if (h) title = jdbUnescape(h[1].replace(/<[^>]+>/g, '')).trim(); }
+  const f = jdbPanelFields(html);
+  const gv = function (labels) { return jdbPanelValue(f, labels); };
+  const gl = function (labels) { return jdbPanelList(f, labels); };
+  const foundCode = normalizeCode(gv(['番號', '番号']));
+  if (!foundCode || foundCode !== code) return null;
+  const cover = jdbExtractCover(html);
+  const rm = gv(['評分', '评分']).match(/(\d+(?:\.\d+)?)/);
+  const rc = gv(['評分', '评分']).match(/(\d+)\s*(?:人|票|評價|评价)/);
+  const tm = gv(['時長', '时长']).match(/(\d+)/);
+  const slug = String(detailUrl).match(/\/v\/([A-Za-z0-9]+)/);
+  return {
+    code: code, title: title || code, summary: '',
+    cover: cover, posterThumb: jdbThumb(cover), previews: jdbPreviews(html),
+    actorImages: jdbActorImages(html, cover),
+    actors: gl(['演員', '演员']).map(function (a) { return String(a).replace(/[♀♂]/g, '').trim(); }),
+    categories: gl(['類別', '类别']),
+    studio: gv(['片商', '製作商', '制作商', '發行商', '发行商', '發行']) || '',
+    director: gv(['導演', '导演']) || '', series: gv(['系列']) || '',
+    releaseDate: (gv(['日期']) || '').slice(0, 10),
+    rating: rm ? parseFloat(rm[1]) : 0, ratingCount: rc ? parseInt(rc[1], 10) : 0,
+    runtime: tm ? parseInt(tm[1], 10) : 0,
+    detailUrl: detailUrl, slug: slug ? slug[1] : code, source: 'JavDB'
+  };
+}
+function jdbPageBad(status, text) {
+  if (status !== 200 || !text) return true;
+  const t = String(text);
+  if (/(?:Attention Required|Sorry, you have been blocked|Just a moment|Checking your browser|Rate limit|Too Many Requests|请求频繁|访问过于频繁|访问频率|帳號已被(?:臨時)?停用|账号已被(?:临时)?停用)/i.test(t)) return true;
+  if (/(?:會員登入|会员登录|請先登入|请先登录|登入以繼續|登录后继续)/i.test(t)) return true;
+  const title = jdbTitle(t);
+  if (/(?:登入|登錄|登录|Sign in|Log in)/i.test(title) && !/href=["']\/v\/[A-Za-z0-9]+/i.test(t)) return true;
+  if (/type=["']password["']/i.test(t) && !/href=["']\/v\/[A-Za-z0-9]+/i.test(t)) return true;
+  return false;
+}
+function jdbGetText(url, cb) {
+  const gap = MIN_GAP_MS + Math.floor(Math.random() * 200);
+  const slot = Math.max(Date.now(), _lastReqAt) + gap;
+  _lastReqAt = slot;
+  later(function () {
+    try {
+      $httpClient.get({ url: url, headers: { 'User-Agent': JDB_UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8', 'Referer': (String(url).match(/^https?:\/\/[^/]+/i) || [JDB_BASES[0]])[0] + '/', 'Upgrade-Insecure-Requests': '1' } }, function (err, resp, data) {
+        cb(err ? 0 : (resp && resp.status ? resp.status : 0), data || '');
+      });
+    } catch (e) { cb(0, ''); }
+  }, Math.max(0, slot - Date.now()));
+}
+// JavDB 兜底取数：搜索番号 -> 详情 -> 解析成与 mapMovieInfo 对齐的 meta。cb(meta|null)
+function fetchJavDBFallback(code, raw, cb) {
+  const terms = [];
+  const addTerm = function (t) { if (t && terms.indexOf(t) < 0) terms.push(t); };
+  const fc = code.match(/^FC2-(\d+)$/);
+  if (fc) { addTerm(fc[1]); addTerm(code); } else { addTerm(raw || code); addTerm(code); }
+  let bi = 0;
+  const tryBase = function () {
+    if (bi >= JDB_BASES.length) { log('jdb fallback notfound ' + code); return cb(null); }
+    const base = JDB_BASES[bi++];
+    let ti = 0;
+    const tryTerm = function () {
+      if (ti >= terms.length) return tryBase();
+      const term = terms[ti++];
+      jdbGetText(base + '/search?q=' + encodeURIComponent(term) + '&f=all', function (st, text) {
+        if (jdbPageBad(st, text)) { log('jdb search bad ' + code + ' @' + base + ' st=' + st); return tryTerm(); }
+        const detailUrl = jdbFindDetail(text, code, raw || code, base);
+        if (!detailUrl) { log('jdb search no detail ' + code + ' term=' + term); return tryTerm(); }
+        const posterThumb = jdbSearchThumb(text, detailUrl);
+        jdbGetText(detailUrl, function (st2, text2) {
+          let meta = (!jdbPageBad(st2, text2)) ? jdbParseDetail(text2, code, detailUrl) : null;
+          if (!meta) return tryTerm();
+          if (!meta.posterThumb && posterThumb) meta.posterThumb = jdbThumb(posterThumb) || posterThumb;
+          meta.posterThumb = dmmPortrait(meta.posterThumb);
+          if (isBlockedImage(meta.cover)) meta.cover = '';
+          if (isBlockedImage(meta.posterThumb)) meta.posterThumb = '';
+          cleanMetaActors(meta);
+          log('jdb fallback hit ' + code + ' @' + base);
+          cb(meta);
+        });
+      });
+    };
+    tryTerm();
+  };
+  tryBase();
+}
+
 // 40 位十六进制 revision（确定性，供 v2 components 引用）
 function revisionHash(s) {
   let out = '', h = 2166136261;
@@ -1582,7 +1831,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.9.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.0.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
