@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v3.8.1 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v3.9.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -41,6 +41,9 @@
 //           但 buildEntity 用后端返回番号算 entityKey，番号被模糊匹配成别的片时两者 id 不一致，
 //           SenPlayer 按 id 找不到实体。现统一用查询番号作 id 基准；并对刮到的番号做严格校验，
 //           与查询番号不符一律放行（如搜 ONED-314 返回 NHDTC-01401 不再错配）。
+//   v3.9.0：手动匹配搜索改为列出 MetaTube 全部精确源（FANZA/MGS/JAV321/JavBus…）供选择，
+//           每个源独立伪 id = hash(番号|provider|源id)，标题带 [源名] 标记；点击后用选中源
+//           拉详情生成实体，entityKey 直接用该伪 id（与 results[0].id 一致）。非番号/无精确源放行。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -118,7 +121,9 @@ const ALIAS_INDEX_KEY = 'alias_index';                    // 归一缓存索引:
 const ALIAS_STATE_KEY = 'alias_state_v1';                 // 别名表拉取状态 {okAt, failAt}
 const OLD_CACHE_KEY = 'senplayer_metatube_cache_v10';     // 旧大对象缓存（一次性迁移后删除）
 const OLD_ACTOR_KEY = 'senplayer_metatube_actor_v1';
-const MANUAL_ID_KEY = 'avs_manual_id_v1_';                // 手动匹配伪 id -> 番号：{code, lang, ts}
+// 手动匹配伪 id -> {code, provider, sid, lang, ts}。v3.9.0 起每个源独立伪 id；
+// 旧映射只有 {code, lang, ts}（无 provider），media 阶段自动兼容走单源逻辑。
+const MANUAL_ID_KEY = 'avs_manual_id_v1_';
 const MANUAL_ID_INDEX = 'avs_manual_id_v1_index';         // 手动匹配伪 id 索引（清缓存用）
 const MANUAL_TTL_MS = 24 * 3600 * 1000;                   // 伪 id 映射有效期 24h
 const CACHE_TTL_MS = 30 * 24 * 3600 * 1000;
@@ -898,13 +903,15 @@ function hashNum(str, mod) {
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % mod;
   return h;
 }
-function buildEntity(meta, item, forceCode) {
+function buildEntity(meta, item, forceCode, forceId) {
   const language = item.language || 'zh-CN';
   // v3.8.1：id 可由调用方指定。手动匹配时传「用户查询番号」，保证 search 结果的
   // providerId 与 media/batch 的 entityKey/entities key 用同一个番号算，SenPlayer 才能
   // 按 id 在 entities 里找到实体（否则后端模糊返回别的番号会算出不同 id -> 保存失败）。
-  const idCode = forceCode || meta.code || '';
-  const fakeId = 900000000 + hashNum(idCode, 90000000);
+  // v3.9.0：多源时直接传 forceId（每个源独立伪 id），不再由番号 hash 推导。
+  const fakeId = (typeof forceId === 'number' && isFinite(forceId))
+    ? forceId
+    : 900000000 + hashNum(forceCode || meta.code || '', 90000000);
   const entityKey = 'tmdb:movie:' + fakeId + ':' + language;
   const yearM = String(meta.releaseDate || '').match(/^(\d{4})-/);
   const year = yearM ? parseInt(yearM[1], 10) : 0;
@@ -1045,7 +1052,7 @@ function buildEntity(meta, item, forceCode) {
   return { entityKey: entityKey, item: entityItem, cast: cast, crew: crew, images: images };
 }
 
-// ============ 手动匹配：单番号重新刮削（v3.8.0，v3.8.1 修保存失败） ============
+// ============ 手动匹配：单番号重新刮削（v3.8.0，v3.8.1 修保存失败，v3.9.0 列全部源） ============
 // SenPlayer 手动匹配走两个独立端点，与自动刮削的 match/batch 不同：
 //   1) GET  /api/scrape/v1/search?query=<名称>...   -> 搜索结果列表
 //   2) POST /api/scrape/v1/media/batch  {items:[{id:<providerId>}]} -> 实体详情
@@ -1091,6 +1098,69 @@ function manualGetMeta(code, cb) {
     use(meta);
   });
 }
+// v3.9.0：按番号拉 MetaTube 搜索到的「全部精确源」，不去详情、不设 provider 限制，供手动匹配列表选择。
+// cb(sources) — sources: [{provider, sid, title, releaseDate, cover, thumb, home}]；番号无精确源时 cb([])。
+function manualSearchSources(code, cb) {
+  const q = '/v1/movies/search?q=' + encodeURIComponent(code) + '&fallback=true';
+  getJSON(q, function (status, obj) {
+    if (status !== 200 || !obj) { log('manual sources search failed ' + code + ' status=' + status); return cb([]); }
+    let list = Array.isArray(obj.data) ? obj.data : (obj.data && Array.isArray(obj.data.results) ? obj.data.results : []);
+    // 只留番号精确匹配的源（避免 fallback 混入别的番号，如搜 ONED-314 混进 NHDTC-01401）。
+    list = list.filter(function (x) { return x && x.provider && x.id && normalizeCode(x.number) === code; });
+    const seen = {}, sources = [];
+    list.forEach(function (x) {
+      const key = x.provider + '|' + x.id;
+      if (seen[key]) return;
+      seen[key] = 1;
+      let cover = dmmPortrait(x.cover_url || '');
+      let thumb = dmmPortrait(x.thumb_url || '');
+      if (isBlockedImage(cover)) cover = '';
+      if (isBlockedImage(thumb)) thumb = '';
+      sources.push({
+        provider: x.provider, sid: String(x.id), title: x.title || code,
+        releaseDate: x.release_date || '', score: x.score,
+        cover: cover, thumb: thumb, home: x.homepage || ''
+      });
+    });
+    log('manual sources ' + code + ' -> ' + sources.length + ' exact source(s)');
+    cb(sources);
+  });
+}
+// v3.9.0：源专属伪 id = hash(番号|provider|源id)，冲突时顺延，保证每个源独立且可稳定找回。
+function manualSourceId(code, provider, sid) {
+  let id = 900000000 + hashNum(code + '|' + provider + '|' + sid, 90000000);
+  let guard = 0;
+  while (guard++ < 1000) {
+    const occupied = storeRead(MANUAL_ID_KEY + id); // 已映射给别的源则顺延
+    if (!occupied) break;
+    if (occupied.code === code && occupied.provider === provider && occupied.sid === sid) break;
+    id++;
+  }
+  return id;
+}
+// v3.9.0：按用户选中的源拉详情（绕过 fetchMetaTube 的「取首个源」），严格校验番号后回调 meta。
+function manualGetMetaFromSource(code, provider, sid, cb) {
+  let m = movieGet(code + '|' + provider + '|' + sid);
+  const use = function (meta) {
+    if (!meta) return cb(null);
+    if (normalizeCode(meta.code) !== code) { log('manual src meta mismatch ' + code + '/' + provider + ' -> ' + meta.code); return cb(null); }
+    cleanMetaActors(meta);
+    attachAliasMaps({ _m: meta }, function () { cb(meta); });
+  };
+  if (m) return use(m);
+  getJSON('/v1/movies/' + encodeURIComponent(provider) + '/' + encodeURIComponent(sid) + '?lazy=false', function (st, obj) {
+    if (st !== 200 || !obj || !obj.data) { log('manual src detail fail ' + code + '/' + provider); return cb(null); }
+    const meta = mapMovieInfo(obj.data, code);
+    if (!meta.title || !meta.code) return cb(null);
+    if (!meta.cover && obj.data.cover_url) meta.cover = dmmPortrait(obj.data.cover_url);
+    if (!meta.posterThumb && obj.data.thumb_url) meta.posterThumb = dmmPortrait(obj.data.thumb_url);
+    meta.posterThumb = dmmPortrait(meta.posterThumb);
+    if (isBlockedImage(meta.cover)) meta.cover = '';
+    if (isBlockedImage(meta.posterThumb)) meta.posterThumb = '';
+    movieSet(code + '|' + provider + '|' + sid, meta);
+    use(meta);
+  });
+}
 // 40 位十六进制 revision（确定性，供 v2 components 引用）
 function revisionHash(s) {
   let out = '', h = 2166136261;
@@ -1111,7 +1181,7 @@ function tmdbToV2(img) {
     sources: [{ role: 'primary', kind: 'http', base: 'absolute', url: 'https://image.tmdb.org/t/p/' + size + path }]
   };
 }
-// GET /api/scrape/v1/search：番号 -> 用 MetaTube 结果替换；非番号原样放行。
+// GET /api/scrape/v1/search：番号 -> 列出 MetaTube 全部精确源供选择；非番号/无精确源原样放行。
 function handleManualSearch() {
   const resp = parseJSON(($response && $response.body) || '');
   if (!resp || !resp.data) return $done({});
@@ -1125,32 +1195,36 @@ function handleManualSearch() {
   if (!found) { log('manual search passthrough (non-code) q=' + query); return $done({}); }
   const code = found.code;
   log('manual search code=' + code + ' q=' + query);
-  manualGetMeta(code, function (meta) {
-    if (!meta) { log('manual search meta miss ' + code + ' -> passthrough'); return $done({}); }
-    const built = buildEntity(meta, { language: lang }, code); // v3.8.1：id 用查询番号算，与映射 key 一致
-    const imgs = built.images || {};
-    const fakeId = 900000000 + hashNum(code, 90000000);
-    const result = {
-      provider: 'tmdb', providerId: String(fakeId), type: 'movie', language: lang,
-      title: built.item.title, originalTitle: built.item.originalTitle,
-      overview: built.item.overview, releaseDate: built.item.releaseDate, year: built.item.year,
-      images: {
-        poster: tmdbToV2(imgs.poster), backdrop: tmdbToV2(imgs.backdrop),
-        posterDetail: tmdbToV2(imgs.posterDetail), backdropDetail: tmdbToV2(imgs.backdropDetail)
-      },
-      revision: 2, popularity: built.item.popularity || 0,
-      voteAverage: built.item.voteAverage || 0, voteCount: built.item.voteCount || 0,
-      genres: built.item.genres || [], keywords: built.item.keywords || [], mediaId: fakeId
-    };
-    // 记下 伪id -> 番号 映射，供 media/batch 找回
-    const id = String(fakeId);
-    storeWrite(MANUAL_ID_KEY + id, { code: code, lang: lang, ts: Date.now() });
-    const idx = storeRead(MANUAL_ID_INDEX) || [];
-    if (idx.indexOf(id) < 0) { idx.push(id); if (idx.length > 200) idx.shift(); storeWrite(MANUAL_ID_INDEX, idx); }
-    if (!Array.isArray(resp.data.results)) resp.data.results = [];
-    resp.data.results = [result];
-    resp.data.totalResults = 1; resp.data.totalPages = 1; resp.data.page = 1;
-    log('manual search replaced ' + code + ' -> id=' + id);
+  manualSearchSources(code, function (sources) {
+    if (!sources.length) { log('manual search no exact source ' + code + ' -> passthrough'); return $done({}); }
+    const results = [], idx = storeRead(MANUAL_ID_INDEX) || [];
+    sources.forEach(function (src) {
+      const fakeId = manualSourceId(code, src.provider, src.sid);
+      const id = String(fakeId);
+      const relM = String(src.releaseDate || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+      const year = relM ? parseInt(relM[1], 10) : 0;
+      const releaseDate = relM ? relM[1] + '-' + relM[2] + '-' + relM[3] : '';
+      // 标题带源标记，方便用户区分「同一番号不同源」；如 [FANZA] [MGS] [JAV321]。
+      const tag = '[' + src.provider + ']';
+      const dispTitle = tag + ' ' + code + ' ' + src.title;
+      const poster = tmdbToV2({ $tmdb: ['/javdb/' + code + '-v311.jpg', 'w780'] });
+      const backdrop = tmdbToV2({ $tmdb: ['/javdb/' + code + '-c-v311.jpg', 'w1280'] });
+      results.push({
+        provider: 'tmdb', providerId: id, type: 'movie', language: lang,
+        title: dispTitle, originalTitle: code + ' ' + src.title,
+        overview: '', releaseDate: releaseDate, year: year,
+        images: { poster: poster, backdrop: backdrop, posterDetail: poster, backdropDetail: backdrop },
+        revision: 2, popularity: 0, voteAverage: 0, voteCount: 0,
+        genres: [], keywords: [], mediaId: fakeId
+      });
+      // 记下 源伪id -> {番号, provider, 源id}，供 media/batch 用选中源拉详情。
+      storeWrite(MANUAL_ID_KEY + id, { code: code, provider: src.provider, sid: src.sid, lang: lang, ts: Date.now() });
+      if (idx.indexOf(id) < 0) { idx.push(id); if (idx.length > 200) idx.shift(); }
+    });
+    storeWrite(MANUAL_ID_INDEX, idx);
+    resp.data.results = results;
+    resp.data.totalResults = results.length; resp.data.totalPages = 1; resp.data.page = 1;
+    log('manual search replaced ' + code + ' -> ' + results.length + ' source(s)');
     $done({ body: JSON.stringify(resp) });
   });
 }
@@ -1173,10 +1247,9 @@ function handleManualMedia() {
   });
   const ids = Object.keys(hits);
   if (!ids.length) { log('manual media passthrough (no mapped id)'); return $done({}); }
-  const codes = [];
-  ids.forEach(function (id) { if (codes.indexOf(hits[id].code) < 0) codes.push(hits[id].code); });
+  // v3.9.0：按「源伪 id」逐个取数（每个源独立），旧映射（无 provider）仍按番号取。
   const metas = {};
-  let left = codes.length, emitted = false;
+  let left = ids.length, emitted = false;
   const assemble = function () {
     if (emitted) return;
     emitted = true;
@@ -1186,10 +1259,13 @@ function handleManualMedia() {
     if (!Array.isArray(data.results)) data.results = [];
     let replaced = 0;
     ids.forEach(function (id) {
-      const rec = hits[id], meta = metas[rec.code];
+      const rec = hits[id], meta = metas[id];
       if (!meta) return;
-      // v3.8.1：id 用映射里的查询番号算（不是 meta.code），保证 entityKey 与请求 id/搜索 providerId 一致。
-      const built = buildEntity(meta, { language: rec.lang || 'zh-CN' }, rec.code);
+      // v3.9.0：entityKey 直接用该源的伪 id（与 results[0].id / 搜索 providerId 三者一致），
+      // 旧映射（无 provider）走 forceCode 番号 hash 兼容。
+      const built = (rec.provider && rec.sid)
+        ? buildEntity(meta, { language: rec.lang || 'zh-CN' }, undefined, Number(id))
+        : buildEntity(meta, { language: rec.lang || 'zh-CN' }, rec.code);
       const imgs = built.images || {};
       const images = {
         poster: tmdbToV2(imgs.poster), backdrop: tmdbToV2(imgs.backdrop),
@@ -1205,9 +1281,10 @@ function handleManualMedia() {
       const crew = (built.crew || []).map(function (c) {
         return { id: c.id, name: c.name, job: c.job, department: c.department, image: null };
       });
-      const castRev = revisionHash(rec.code + '|cast');
-      const crewRev = revisionHash(rec.code + '|crew');
-      const imgRev = revisionHash(rec.code + '|images');
+      const revBase = id; // v3.9.0：用源伪 id 作 revision 基准，避免同番号多源引用冲突
+      const castRev = revisionHash(revBase + '|cast');
+      const crewRev = revisionHash(revBase + '|crew');
+      const imgRev = revisionHash(revBase + '|images');
       data.entities[built.entityKey] = {
         item: built.item,
         components: [
@@ -1230,12 +1307,18 @@ function handleManualMedia() {
     $done({ body: JSON.stringify(resp) });
   };
   later(function () { if (!emitted) { try { assemble(); } catch (e) { log('manual media error ' + e); $done({}); } } }, WATCHDOG_MS);
-  codes.forEach(function (code) {
-    manualGetMeta(code, function (meta) {
-      metas[code] = meta;
+  ids.forEach(function (id) {
+    const rec = hits[id];
+    const got = function (meta) {
+      metas[id] = meta;
       left--;
       if (left <= 0) assemble();
-    });
+    };
+    if (rec.provider && rec.sid) {
+      manualGetMetaFromSource(rec.code, rec.provider, rec.sid, got);
+    } else {
+      manualGetMeta(rec.code, got); // 兼容 v3.8.1 旧映射（只有 code/lang）
+    }
   });
 }
 
@@ -1499,7 +1582,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.8.1 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v3.9.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
