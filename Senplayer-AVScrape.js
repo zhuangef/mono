@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v3.8.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v3.8.1 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -37,6 +37,10 @@
 //           仅当搜索词是番号(严格识别)时用 MetaTube 结果替换；非番号关键词原样放行、不影响正常影片。
 //           media/batch 用 search 阶段写入的 伪id->番号 映射找回番号、生成 transportVersion 2 实体。
 //           lplugin 需重新导入（新增 AVScrape-Search/MediaReq/MediaResp 三条规则）。
+//   v3.8.1：修复手动匹配点击搜索结果「匹配保存失败」：search 的 providerId 用查询番号算、
+//           但 buildEntity 用后端返回番号算 entityKey，番号被模糊匹配成别的片时两者 id 不一致，
+//           SenPlayer 按 id 找不到实体。现统一用查询番号作 id 基准；并对刮到的番号做严格校验，
+//           与查询番号不符一律放行（如搜 ONED-314 返回 NHDTC-01401 不再错配）。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -894,9 +898,13 @@ function hashNum(str, mod) {
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % mod;
   return h;
 }
-function buildEntity(meta, item) {
+function buildEntity(meta, item, forceCode) {
   const language = item.language || 'zh-CN';
-  const fakeId = 900000000 + hashNum(meta.code, 90000000);
+  // v3.8.1：id 可由调用方指定。手动匹配时传「用户查询番号」，保证 search 结果的
+  // providerId 与 media/batch 的 entityKey/entities key 用同一个番号算，SenPlayer 才能
+  // 按 id 在 entities 里找到实体（否则后端模糊返回别的番号会算出不同 id -> 保存失败）。
+  const idCode = forceCode || meta.code || '';
+  const fakeId = 900000000 + hashNum(idCode, 90000000);
   const entityKey = 'tmdb:movie:' + fakeId + ':' + language;
   const yearM = String(meta.releaseDate || '').match(/^(\d{4})-/);
   const year = yearM ? parseInt(yearM[1], 10) : 0;
@@ -1037,7 +1045,7 @@ function buildEntity(meta, item) {
   return { entityKey: entityKey, item: entityItem, cast: cast, crew: crew, images: images };
 }
 
-// ============ 手动匹配：单番号重新刮削（v3.8.0） ============
+// ============ 手动匹配：单番号重新刮削（v3.8.0，v3.8.1 修保存失败） ============
 // SenPlayer 手动匹配走两个独立端点，与自动刮削的 match/batch 不同：
 //   1) GET  /api/scrape/v1/search?query=<名称>...   -> 搜索结果列表
 //   2) POST /api/scrape/v1/media/batch  {items:[{id:<providerId>}]} -> 实体详情
@@ -1062,10 +1070,18 @@ function manualCodeFromQuery(query) {
   return { code: code, raw: norm };
 }
 // 取 meta：优先缓存，否则刮削并写缓存；统一清洗演员名 + 归一后回调。
+// v3.8.1：严格番号校验——fetchMetaTube 的 fallback 模糊兜底可能返回别的番号
+//（实测搜 ONED-314 返回 NHDTC-01401）。若刮到的番号与查询番号不一致，必须按未命中放行：
+// 否则 search 结果的 providerId（用查询番号算）与 media/batch 的 entityKey（用返回番号算）
+// 会用不同 id，SenPlayer 按 id 在 entities 里找不到实体 ->「匹配保存失败」。
 function manualGetMeta(code, cb) {
   const hit = movieGet(code);
   const use = function (meta) {
     if (!meta) return cb(null);
+    if (normalizeCode(meta.code) !== code) {
+      log('manual meta mismatch ' + code + ' -> ' + meta.code + ' -> passthrough');
+      return cb(null);
+    }
     cleanMetaActors(meta);
     attachAliasMaps({ _m: meta }, function () { cb(meta); });
   };
@@ -1111,7 +1127,7 @@ function handleManualSearch() {
   log('manual search code=' + code + ' q=' + query);
   manualGetMeta(code, function (meta) {
     if (!meta) { log('manual search meta miss ' + code + ' -> passthrough'); return $done({}); }
-    const built = buildEntity(meta, { language: lang });
+    const built = buildEntity(meta, { language: lang }, code); // v3.8.1：id 用查询番号算，与映射 key 一致
     const imgs = built.images || {};
     const fakeId = 900000000 + hashNum(code, 90000000);
     const result = {
@@ -1172,7 +1188,8 @@ function handleManualMedia() {
     ids.forEach(function (id) {
       const rec = hits[id], meta = metas[rec.code];
       if (!meta) return;
-      const built = buildEntity(meta, { language: rec.lang || 'zh-CN' });
+      // v3.8.1：id 用映射里的查询番号算（不是 meta.code），保证 entityKey 与请求 id/搜索 providerId 一致。
+      const built = buildEntity(meta, { language: rec.lang || 'zh-CN' }, rec.code);
       const imgs = built.images || {};
       const images = {
         poster: tmdbToV2(imgs.poster), backdrop: tmdbToV2(imgs.backdrop),
@@ -1482,7 +1499,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.8.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v3.8.1 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
