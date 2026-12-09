@@ -1,7 +1,26 @@
-# Senplayer-AVScrape v3.7.16 — MetaTube 源（翻译默认关闭）
+# Senplayer-AVScrape v3.8.0 — MetaTube 源（翻译默认关闭）
 
-> **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可，LOON 里「更新插件」刷新脚本。lplugin 规则段未改、不用重新导入。
-> （若你是从更早的 `-v2.17` 旧插件升级，需先删旧插件、用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。）
+> **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。
+> ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
+
+## v3.8.0：手动匹配 —— 单番号视频重新刮削
+
+在媒体库选中一个视频 →「手动匹配」时，用番号重新刮削。原流程中手动匹配走的是**两个和自动刮削完全不同的端点**，此前插件未覆盖，番号片搜不到或匹配到错误 TMDB 结果。本次新增对这两个端点的接管：
+
+| 端点 | 方法 | 处理 |
+|---|---|---|
+| `/api/scrape/v1/search?query=<名称>` | GET | 搜索词是番号时，用 MetaTube 结果替换搜索列表；**非番号关键词原样放行** |
+| `/api/scrape/v1/media/batch` | POST | 只对命中「伪 id→番号」映射的条目生成实体；其他 id 原样放行，不影响正常影片 |
+
+关键点：
+- **番号严格识别**：单 token、含数字、标准连字符番号（可多段，如 `HARAMASE-HAKAI-0010`、`259LUXU-1900`）或短「字母+数字」（`ABP984`）。普通片名（含空格，如截图里的 `Shinjuku Incident`）、片名+年份（`Taken-2008`）、纯数字年份统统放行。
+- **两阶段映射**：search 命中番号时把 `伪id(900000000+hash) → 番号` 写入持久化存储；media/batch 用请求里的 id 找回番号刮削，生成响应。映射 24h 过期、清缓存时一并清除。
+- **新版响应格式**：search 结果与 media/batch 实体按 SenPlayer 6.4.99 的 **transportVersion 2** 构造——`components` 是 hash→内容 的字典，实体用 `{name, revision}` 引用，图片用 `identity/sources` 对象（封面/预览/演员头像仍走 `/javdb/<番号>-...-v311.jpg` 本地回图，复用 immutable 缓存）。标题/简介/演员分组逻辑与自动刮削完全一致。
+- **不影响正常影片**：非番号 query、未映射的 media/batch id、MetaTube 查不到的番号，一律 `$done({})` 原样放行。
+
+**验证**：桩测试 12 项全通过（非番号放行、番号替换搜索、v2 图片、映射写入、未映射放行、实体注入、components hash、演员清洗、标题含番号、entityKey 指向）；`node --check` 通过。
+
+**生效方式**：需重新导入 lplugin（见顶部说明），导入后手动匹配番号片即生效。
 
 ## v3.7.16：MGS 身份词改年龄锚点截断
 
