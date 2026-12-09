@@ -1,7 +1,18 @@
-# Senplayer-AVScrape v3.8.1 — MetaTube 源（翻译默认关闭）
+# Senplayer-AVScrape v3.9.0 — MetaTube 源（翻译默认关闭）
 
-> **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v3.8.1 未改 lplugin 规则，只覆盖 js 即可生效。
+> **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v3.8.1 起未改 lplugin 规则，只覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
+
+## v3.9.0：手动匹配列出全部源供选择
+
+此前手动匹配搜索一个番号只返回**单个结果**（固定取 MetaTube 首个源），无法选其他源。本次改为：
+
+- **列出全部精确源**：搜索番号时调 MetaTube search，把 `number` 精确等于该番号的**所有源**（如 `ABP-984` 实测有 FANZA×2、MGS、JAV321、JavBus 等）全部列成候选，标题带 `[源名]` 前缀（`[FANZA]`/`[MGS]`/`[JAV321]`…）便于区分；每个源有**独立伪 id** `hash(番号|provider|源id)`（冲突自动顺延）。
+- **按选中源刮削**：点选任一候选后，media/batch 用映射里记录的 `provider + 源id` 拉**该源**详情（演员、简介、预览图、评分按该源），实体 `entityKey` 直接用该源伪 id，与 `results[0].id`/搜索 `providerId` 三者一致（不重蹈 v3.8.0 保存失败）。
+- **安全放行**：非番号关键词、`number` 无精确匹配的源（如搜 `ONED-314` 只模糊命中 `NHDTC-01401`）一律不注入，保持原样，不影响正常影片。
+- 旧映射（v3.8.1 只有番号、无源信息）自动兼容，仍按单源逻辑处理。
+
+桩测试 15/15 通过（多源列表、独立 id、按源取详情、演员清洗、id 一致、错番号放行）。
 
 ## v3.8.1：修复手动匹配点击搜索结果「匹配保存失败，请重试」
 
