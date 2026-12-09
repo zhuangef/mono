@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v3.7.9 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v3.7.10 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -34,6 +34,7 @@
 //   v3.7.8：summary 本身含换行时压成单行再拼进 overview（中日文断行直接接上，西文断行补空格，<br> 一并去掉）。
 //   v3.7.9：演员名归一——直查 Gfriends Filetree.json 索引，同一演员不同名字统一显示为组内简体中文名
 //           （无简体名时用主流艺名）；解析结果按演员逐个缓存，索引整表不落盘，拉取失败保持原名。
+//   v3.7.10：归一汇总日志每次必打（全部命中缓存时也打印 cached/renamed/pending），便于确认归一已运行。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -437,25 +438,29 @@ function resolveActorAliases(names, cb) {
   const out = {};
   if (!GF_ALIAS_ENABLED || !names || !names.length) return cb(out);
   const pending = [];
+  let cachedCount = 0;
   names.forEach(function (name) {
     if (!name || out[name] !== undefined || pending.indexOf(name) >= 0) return;
     const cached = gfAliasGet(name);
     if (cached === undefined) pending.push(name);
-    else if (cached && cached !== name) out[name] = cached;
+    else { cachedCount++; if (cached && cached !== name) out[name] = cached; }
   });
-  if (!pending.length) return cb(out);
+  if (!pending.length) {
+    log('gf alias cached=' + cachedCount + ' renamed=' + Object.keys(out).length + ' pending=0');
+    return cb(out);
+  }
   const state = storeRead(GF_ALIAS_STATE_KEY) || {};
   const now = Date.now();
   const throttled = (state.okAt && now - state.okAt < GF_INDEX_MIN_INTERVAL_MS) ||
                     (state.failAt && now - state.failAt < GF_INDEX_FAIL_RETRY_MS);
   if (throttled) {
-    log('gf alias skip fetch (throttled) pending=' + pending.length);
+    log('gf alias skip fetch (throttled) cached=' + cachedCount + ' pending=' + pending.length);
     return cb(out);
   }
   fetchFiletree(function (content) {
     if (!content) {
       storeWrite(GF_ALIAS_STATE_KEY, { okAt: state.okAt || 0, failAt: Date.now() });
-      log('gf alias index unavailable, keep original names pending=' + pending.length);
+      log('gf alias index unavailable, keep original names cached=' + cachedCount + ' pending=' + pending.length);
       return cb(out);
     }
     storeWrite(GF_ALIAS_STATE_KEY, { okAt: Date.now(), failAt: 0 });
@@ -504,16 +509,16 @@ function resolveActorAliases(names, cb) {
         gfAliasSet(n, canonical);
         if (canonical && canonical !== n) { out[n] = canonical; resolved++; }
       });
-      log('gf alias resolved=' + resolved + '/' + pending.length);
+      log('gf alias resolved=' + resolved + '/' + pending.length + ' cached=' + cachedCount + ' renamed=' + Object.keys(out).length);
     } catch (e) {
-      log('gf alias parse error ' + e);
+      log('gf alias parse error ' + e + ' cached=' + cachedCount + ' pending=' + pending.length);
     }
     cb(out);
   });
 }
 // 给每部 meta 挂 _aliasMap（仅内存，不落盘）：覆盖新鲜刮削与缓存命中两条路径。
 function attachAliasMaps(metas, cb) {
-  if (!GF_ALIAS_ENABLED) return cb();
+  if (!GF_ALIAS_ENABLED) { log('gf alias disabled'); return cb(); }
   const names = [];
   Object.keys(metas || {}).forEach(function (code) {
     ((metas[code] && metas[code].actors) || []).forEach(function (a) {
@@ -521,7 +526,7 @@ function attachAliasMaps(metas, cb) {
       if (n && names.indexOf(n) < 0) names.push(n);
     });
   });
-  if (!names.length) return cb();
+  if (!names.length) { log('gf alias no actors'); return cb(); }
   resolveActorAliases(names, function (map) {
     Object.keys(metas || {}).forEach(function (code) {
       if (metas[code]) metas[code]._aliasMap = map;
@@ -1278,7 +1283,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.7.9 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v3.7.10 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +

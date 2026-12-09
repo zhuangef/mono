@@ -1,7 +1,11 @@
-# Senplayer-AVScrape v3.7.9 — MetaTube 源（翻译默认关闭）
+# Senplayer-AVScrape v3.7.10 — MetaTube 源（翻译默认关闭）
 
 > **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可，LOON 里「更新插件」刷新脚本。lplugin 规则段未改、不用重新导入。
 > （若你是从更早的 `-v2.17` 旧插件升级，需先删旧插件、用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。）
+
+## v3.7.10：归一汇总日志每次必打
+
+只改日志：演员名归一每次运行都打印汇总行，全部命中归一缓存时打印 `gf alias cached=<命中数> renamed=<改名数> pending=0`，无演员时打印 `gf alias no actors`，其余路径的原有日志补上 cached 数。归一逻辑、缓存与节流行为不变。
 
 ## v3.7.9：演员名归一（Gfriends 索引直查）
 
