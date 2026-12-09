@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v3.7.10 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v3.7.11 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -35,6 +35,8 @@
 //   v3.7.9：演员名归一——直查 Gfriends Filetree.json 索引，同一演员不同名字统一显示为组内简体中文名
 //           （无简体名时用主流艺名）；解析结果按演员逐个缓存，索引整表不落盘，拉取失败保持原名。
 //   v3.7.10：归一汇总日志每次必打（全部命中缓存时也打印 cached/renamed/pending），便于确认归一已运行。
+//   v3.7.11：去掉成功拉索引的 24 小时节流（有未缓存演员就拉一次，失败仍 1 小时内不重试）；
+//           改名/未命中逐个打印 gf alias 日志。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -77,7 +79,7 @@ const DEEPL_MIN_GAP_MS = 120;         // 相邻 DeepL 请求最小间隔
 const DEEPL_TIMEOUT_MS = 15000;       // 单次翻译超时
 // ---- 演员名归一（v3.7.9，Gfriends 索引直查） ----
 // 同一演员的不同名字（曾用名/译名等）统一显示为 Gfriends 组内的简体中文名，无简体名时用主流艺名。
-// 索引 Filetree.json 约 6.5MB（gzip 约 1MB）：只在出现未缓存演员且距上次成功拉取超过 24 小时才拉一次，
+// 索引 Filetree.json 约 6.5MB（gzip 约 1MB）：只要出现未缓存演员就拉一次（单次执行只拉一次，解析结果逐个落缓存），
 // 内存里解析、只解析本批名字，整表不落盘（persistentStore 单值有大小上限，有 OOM 前科）；
 // 解析结果按演员逐个缓存（gf_alias_<原名>），拉取/解析失败保持原名、不阻断刮削。
 const GF_ALIAS_ENABLED = true;        // 演员名归一开关
@@ -88,7 +90,6 @@ const GF_FILETREE_URLS = [            // 索引地址：jsdelivr 镜像优先，
 ];
 const GF_ALIAS_TTL_MS = 30 * 24 * 3600 * 1000;      // 正结果缓存 30 天
 const GF_ALIAS_NEG_TTL_MS = 7 * 24 * 3600 * 1000;   // 负结果（查不到/歧义）缓存 7 天
-const GF_INDEX_MIN_INTERVAL_MS = 24 * 3600 * 1000;  // 成功拉索引后 24 小时内不再拉
 const GF_INDEX_FAIL_RETRY_MS = 3600 * 1000;         // 拉取失败后 1 小时内不重试
 const GF_ALIAS_TIMEOUT_MS = 30000;                  // 单次拉索引超时
 // ==================================================================
@@ -443,7 +444,7 @@ function resolveActorAliases(names, cb) {
     if (!name || out[name] !== undefined || pending.indexOf(name) >= 0) return;
     const cached = gfAliasGet(name);
     if (cached === undefined) pending.push(name);
-    else { cachedCount++; if (cached && cached !== name) out[name] = cached; }
+    else { cachedCount++; if (cached && cached !== name) { out[name] = cached; log('gf alias ' + name + ' -> ' + cached); } }
   });
   if (!pending.length) {
     log('gf alias cached=' + cachedCount + ' renamed=' + Object.keys(out).length + ' pending=0');
@@ -451,8 +452,7 @@ function resolveActorAliases(names, cb) {
   }
   const state = storeRead(GF_ALIAS_STATE_KEY) || {};
   const now = Date.now();
-  const throttled = (state.okAt && now - state.okAt < GF_INDEX_MIN_INTERVAL_MS) ||
-                    (state.failAt && now - state.failAt < GF_INDEX_FAIL_RETRY_MS);
+  const throttled = state.failAt && now - state.failAt < GF_INDEX_FAIL_RETRY_MS;
   if (throttled) {
     log('gf alias skip fetch (throttled) cached=' + cachedCount + ' pending=' + pending.length);
     return cb(out);
@@ -503,11 +503,11 @@ function resolveActorAliases(names, cb) {
       let resolved = 0;
       pending.forEach(function (n) {
         const canons = name2canons[n] ? Object.keys(name2canons[n]) : [];
-        if (canons.length !== 1) { gfAliasSet(n, null); return; } // 查不到/歧义：负缓存
+        if (canons.length !== 1) { gfAliasSet(n, null); log('gf alias miss ' + n); return; } // 查不到/歧义：负缓存
         const main = canons[0];
         const canonical = gfPickCanonical(main, Object.keys(groups[main] || {}));
         gfAliasSet(n, canonical);
-        if (canonical && canonical !== n) { out[n] = canonical; resolved++; }
+        if (canonical && canonical !== n) { out[n] = canonical; resolved++; log('gf alias ' + n + ' -> ' + canonical); }
       });
       log('gf alias resolved=' + resolved + '/' + pending.length + ' cached=' + cachedCount + ' renamed=' + Object.keys(out).length);
     } catch (e) {
@@ -1283,7 +1283,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v3.7.10 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v3.7.11 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
