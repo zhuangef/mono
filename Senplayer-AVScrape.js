@@ -18,27 +18,15 @@
 //   v3.7.1：fallback 搜索结果按番号精确过滤（避免 fuzzy 结果选错片/借错图）；
 //           DMM thumb 横版 pl.jpg 转竖版 ps.jpg；javbus.com 图片 403 时从候选源借 DMM 图；
 //           演职人员栏演员名保留日文原文（不翻译）。
-//   v3.7.2：演职人员栏导演名也保留日文原文（与演员栏一致，不翻译）；简介里的导演仍用译文。
+//   v3.7.2：演职人员栏导演名也保留原文（与演员栏一致，不翻译）。
 //   v3.7.3：默认关闭 DeepL 翻译（DEEPL_ENABLED=false），不向任何第三方上传文本、清空明文 key；
 //           即使旧缓存里已有译文也不再显示，标题/简介/类别全部保留日文原文。
 //           如需重新开启：把 DEEPL_ENABLED 改回 true 并填入自己的 DEEPL_KEY。
-//   v3.7.4：标题 = 番号 + 标题 + 分类；简介 = 番号 + 标题 + 片商 + 系列 + summary（均按序拼接，日文原文）。
-//   v3.7.5：修复简介重复——SenPlayer 会把 originalTitle 以 [originalTitle] 形式拼在 overview 前，
-//           原先 originalTitle 与 title 同值，故简介弹窗先出现一遍完整标题再出现 overview；现置空 originalTitle。
-//           简介里番号与标题改为空格分隔（番号 标题；片商：X；系列：X；简介：summary）。
-//   v3.7.6：实测 originalTitle 置空后简介仍重复，确认弹窗拼在 overview 前的是 [title] 而非 [originalTitle]。
-//           标题保持不变（番号 标题 分类），overview 去掉番号+标题段，只留片商/系列/简介：summary，避免与 [title] 重复。
-//   v3.7.7：试让简介弹窗不显示分类——弹窗方括号段可能是 originalTitle 为空时回退 title，
-//           故 originalTitle 改填不带分类的「番号 标题」；若弹窗优先用 originalTitle，分类即从弹窗消失，title 不受影响。
-//           （真机实测方括号段确为 title、非 originalTitle 回退，弹窗分类暂时保留不处理。）
-//   v3.7.8：summary 本身含换行时压成单行再拼进 overview（中日文断行直接接上，西文断行补空格，<br> 一并去掉）。
-//   v3.7.9：演员名归一——直查 Gfriends Filetree.json 索引，同一演员不同名字统一显示为组内简体中文名
-//           （无简体名时用主流艺名）；解析结果按演员逐个缓存，索引整表不落盘，拉取失败保持原名。
-//   v3.7.10：归一汇总日志每次必打（全部命中缓存时也打印 cached/renamed/pending），便于确认归一已运行。
-//   v3.7.11：去掉成功拉索引的 24 小时节流（有未缓存演员就拉一次，失败仍 1 小时内不重试）；
-//           改名/未命中逐个打印 gf alias 日志。
-//   v3.7.14：演员名归一改拉自建别名表 actor-aliases.txt（JavDB 有码+无码演员列表提取，
-//           规范名=JavDB 显示名），Gfriends 直查停用；未覆盖/歧义名保持原名，缓存键换 alias_ 前缀。
+//   v3.7.6：标题 = 番号 + 标题 + 分类；SenPlayer 简介弹窗会自拼 [title] 在 overview 前，
+//           故 overview 不放番号+标题，只留 片商：X；系列：X；简介：summary，避免重复。
+//   v3.7.8：summary 含换行时压成单行再拼进 overview（中日文断行直接接上，西文断行补空格，<br> 去掉）。
+//   v3.7.14：演员名归一走自建别名表 actor-aliases.txt（JavDB 有码+无码演员列表提取，规范名=JavDB 显示名）；
+//           未覆盖/歧义名保持原名，结果按演员逐个缓存，拉取失败保持原名、不阻断刮削。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -104,7 +92,7 @@ const CACHE_PREFIX = 'smt_v11_';                          // 影片缓存: smt_v
 const CACHE_INDEX_KEY = 'smt_v11_index';                  // 索引: 仅存番号字符串数组（很小）
 const ACTOR_PREFIX = 'smta_v11_';                         // 演员头像缓存: smta_v11_<演员名>
 const ACTOR_INDEX_KEY = 'smta_v11_index';                 // 演员索引: 演员名数组（很小）
-const ALIAS_PREFIX = 'alias3_';                            // 演员名归一缓存: alias_<原名> -> {name, ts}（旧 gf_alias_ 为 Gfriends 结果，不再使用）
+const ALIAS_PREFIX = 'alias3_';                            // 演员名归一缓存: alias3_<原名> -> {name, ts}
 const ALIAS_INDEX_KEY = 'alias_index';                    // 归一缓存索引: 原名数组（清缓存用）
 const ALIAS_STATE_KEY = 'alias_state_v1';                 // 别名表拉取状态 {okAt, failAt}
 const OLD_CACHE_KEY = 'senplayer_metatube_cache_v10';     // 旧大对象缓存（一次性迁移后删除）
@@ -909,8 +897,7 @@ function buildEntity(meta, item) {
     type: 'movie',
     language: language,
     title: displayTitle,
-    // v3.7.7：填不带分类的「番号 标题」。简介弹窗方括号段若优先取 originalTitle（为空才回退 title），
-    // 弹窗即不显示分类；title 本身不变。真机复测若仍显示分类，说明方括号段确为 title，只能从 title 里去掉分类。
+    // originalTitle 用不带分类的「番号 标题」，与 title（含分类）区分开。
     originalTitle: applyAliasText(codeTitle),
     overview: displayOverview,
     releaseDate: /^\d{4}-\d{2}-\d{2}$/.test(meta.releaseDate || '') ? meta.releaseDate : '',
@@ -953,7 +940,7 @@ function buildEntity(meta, item) {
       : null;
     cast.push({ id: String(900000000 + hashNum(displayName, 90000000)), name: displayName, character: '', image: img, order: cast.length });
   });
-  // v3.7.2：演职人员栏导演名保留日文原名（与演员栏一致，不翻译）；简介里的导演仍用译文。
+  // 演职人员栏导演名保留原名（与演员栏一致，不翻译）。
   const crew = meta.director
     ? [{ id: String(900000000 + hashNum(meta.director, 90000000)), name: meta.director, job: 'Director', department: 'Directing', image: null }]
     : [];
