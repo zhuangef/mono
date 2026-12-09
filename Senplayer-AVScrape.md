@@ -1,7 +1,19 @@
-# Senplayer-AVScrape v3.8.0 — MetaTube 源（翻译默认关闭）
+# Senplayer-AVScrape v3.8.1 — MetaTube 源（翻译默认关闭）
 
-> **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。
+> **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v3.8.1 未改 lplugin 规则，只覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
+
+## v3.8.1：修复手动匹配点击搜索结果「匹配保存失败，请重试」
+
+点击搜索结果保存时报错，根因是**实体 id 与请求 id 对不上**：
+
+- search 阶段的 `providerId` 用**用户查询番号**算（`900000000+hash`），但 `buildEntity` 用**后端返回番号**算 `entityKey`。
+- 当 MetaTube `fallback=true` 把番号模糊匹配成别的片（实测搜 `ONED-314` 返回 `NHDTC-01401`）时，两者算出的 id 不同：`results[0].id=971403911` 却指向 `entityKey=tmdb:movie:942519672:zh-CN`，`entities` 里还残留一个空的原始实体。SenPlayer 按 id 找不到对应实体 → 保存失败。
+
+修复：
+- **统一 id 基准**：`buildEntity` 新增 `forceCode` 参数，手动匹配 search/media-batch 两处都用「查询番号」算 `providerId`/`entityKey`/`mediaId`，保证三者与映射 key、请求 id 完全一致，`entities` 里只生成可被按 id 命中的实体。
+- **严格番号校验**：手动匹配刮到的 `meta.code` 与查询番号不一致时一律放行（不再把错番号内容写进搜索结果）。即 `ONED-314` 这类元数据里查不到的番号，保持原样不误刮，而不是错配成别的片。
+- 自动刮削（`match/batch`）路径不受影响，仍用原逻辑。
 
 ## v3.8.0：手动匹配 —— 单番号视频重新刮削
 
