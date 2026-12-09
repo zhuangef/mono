@@ -1,9 +1,20 @@
-# Senplayer-AVScrape v4.0.0 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
+# Senplayer-AVScrape v4.1.0 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
 
 > **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v3.8.1 起未改 lplugin 规则，只覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
 
+## v4.1.0：手动匹配默认带上 JavDB 结果
+
+此前（v4.0.0）JavDB 只在 MetaTube **完全没有精确源**时才兜底出现。本次改为：手动匹配搜索番号时，**无论 MetaTube 有没有结果，都默认把 JavDB 结果作为 `[JavDB]` 候选追加进列表**，你可以和其他源一起自由挑选：
+
+- **默认追加**：`manualSearchSources` 拉完 MetaTube 全部精确源后，无条件再抓一次 JavDB，追加为 `[JavDB]` 候选；点选后按 JavDB 详情生成实体（与其他源同样的 entityKey 一致性保证）。
+- **失败不影响**：JavDB 抓取失败/撞登录墙时，MetaTube 源列表照常返回，不受影响；两边都没结果时才放行。
+- **自动刮削不变**：自动刮削路径的 JavDB 兜底仍只在 MetaTube 全部无结果时触发（本次只改手动匹配）。
+
+桩测试：手动匹配默认含 JavDB 场景全部通过；`node --check` 通过。
+
 ## v4.0.0：JavDB 兜底源（MetaTube 全部源无结果时）
+>（历史行为：v4.0.0 的手动匹配仅在无精确源时才兜底 JavDB；v4.1.0 起改为默认带上。）
 
 当 MetaTube 所有源都搜不到某番号时，自动改用 **JavDB 网页抓取**兜底，避免番号刮不出来：
 
