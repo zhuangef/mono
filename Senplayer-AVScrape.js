@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.0.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.1.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -49,6 +49,10 @@
 //           （/search 找详情 -> /v/<slug> 解析标题/演员/封面/预览/片商/评分），解析成与 mapMovieInfo
 //           对齐的 meta 后走原有 buildEntity。两域名(javdb.com/javdb582.com)轮换、结果按番号缓存。
 //           兜底请求量极小，不引入 Cookie 捕获。
+//   v4.1.0：手动匹配改为默认总是把 JavDB 结果加入候选列表（不再只在 MetaTube 无精确源时才兜底）：
+//           manualSearchSources 拉完 MetaTube 全部精确源后，无条件再抓一次 JavDB 追加为 [JavDB] 候选，
+//           用户可在多个源之间自由选择；JavDB 抓取失败则保持 MetaTube 源列表不变。自动刮削的 JavDB
+//           兜底逻辑不变（仍仅在 MetaTube 全部无结果时触发）。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -1112,12 +1116,12 @@ function manualGetMeta(code, cb) {
 }
 // v3.9.0：按番号拉 MetaTube 搜索到的「全部精确源」，不去详情、不设 provider 限制，供手动匹配列表选择。
 // cb(sources) — sources: [{provider, sid, title, releaseDate, cover, thumb, home}]；番号无精确源时 cb([])。
-// v4.0.0：MetaTube 无精确源时，用 JavDB 兜底，包装成一个 provider='JavDB' 的候选源。
-function jdbFallbackSource(code, cb) {
-  log('manual sources -> javdb fallback ' + code);
+// v4.1.0：抓 JavDB 并包装成 provider='JavDB' 候选源。手动匹配默认总是追加（不再仅在 MetaTube 无结果时兜底）。
+function jdbSource(code, cb) {
+  log('manual sources -> javdb ' + code);
   fetchJavDBFallback(code, code, function (meta) {
     if (!meta) return cb([]);
-    movieSet(code, meta); // 搜索阶段已抓到，media/batch 直接复用，避免二次抓取
+    movieSet(code, meta); // 缓存供 media/batch 直接复用，避免二次抓取
     cb([{
       provider: 'JavDB', sid: meta.slug || code, title: meta.title || code,
       releaseDate: meta.releaseDate || '', score: meta.rating,
@@ -1128,8 +1132,12 @@ function jdbFallbackSource(code, cb) {
 function manualSearchSources(code, cb) {
   const q = '/v1/movies/search?q=' + encodeURIComponent(code) + '&fallback=true';
   getJSON(q, function (status, obj) {
-    if (status !== 200 || !obj) { log('manual sources search failed ' + code + ' status=' + status); return jdbFallbackSource(code, cb); }
-    let list = Array.isArray(obj.data) ? obj.data : (obj.data && Array.isArray(obj.data.results) ? obj.data.results : []);
+    let list = [];
+    if (status === 200 && obj) {
+      list = Array.isArray(obj.data) ? obj.data : (obj.data && Array.isArray(obj.data.results) ? obj.data.results : []);
+    } else {
+      log('manual sources search failed ' + code + ' status=' + status);
+    }
     // 只留番号精确匹配的源（避免 fallback 混入别的番号，如搜 ONED-314 混进 NHDTC-01401）。
     list = list.filter(function (x) { return x && x.provider && x.id && normalizeCode(x.number) === code; });
     const seen = {}, sources = [];
@@ -1147,9 +1155,14 @@ function manualSearchSources(code, cb) {
         cover: cover, thumb: thumb, home: x.homepage || ''
       });
     });
-    log('manual sources ' + code + ' -> ' + sources.length + ' exact source(s)');
-    if (!sources.length) return jdbFallbackSource(code, cb);
-    cb(sources);
+    log('manual sources ' + code + ' -> ' + sources.length + ' exact metatube source(s)');
+    // v4.0.0：JavDB 作为兜底；v4.1.0：改为默认总是追加（MetaTube 有/无结果都带上 JavDB）。抓取失败则保持 MetaTube 源不变。
+    jdbSource(code, function (jdbSources) {
+      const hasJdb = sources.some(function (s) { return s.provider === 'JavDB'; });
+      const all = hasJdb ? sources : sources.concat(jdbSources);
+      log('manual sources ' + code + ' -> ' + all.length + ' total source(s) (incl JavDB)');
+      cb(all);
+    });
   });
 }
 // v3.9.0：源专属伪 id = hash(番号|provider|源id)，冲突时顺延，保证每个源独立且可稳定找回。
@@ -1195,9 +1208,9 @@ function manualGetMetaFromSource(code, provider, sid, cb) {
   });
 }
 
-// ============ JavDB HTML 兜底源（v4.0.0） ============
-// 当 MetaTube 全部源都搜不到时，改用 JavDB 网页抓取作为兜底。
-// 从旧版 v2.17 移植精简解析链路（匿名、不带 Cookie；兜底请求量极小，两域名轮换）。
+// ============ JavDB HTML 源（v4.0.0 兜底，v4.1.0 手动匹配默认带上） ============
+// 自动刮削：MetaTube 全部源都搜不到时作兜底；手动匹配：作为候选源之一默认加入。
+// 从旧版 v2.17 移植精简解析链路（匿名、不带 Cookie；请求量小，两域名轮换）。
 // 复用本脚本的 normalizeCode / later / log / MIN_GAP_MS。函数统一 jdb 前缀避免冲突。
 const JDB_BASES = ['https://javdb.com', 'https://javdb582.com']; // 主站优先，镜像兜底
 const JDB_UA = 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1';
@@ -1831,7 +1844,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.0.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.1.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
