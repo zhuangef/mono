@@ -1,7 +1,17 @@
-# Senplayer-AVScrape v4.1.0 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
+# Senplayer-AVScrape v4.2.0 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
 
 > **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v3.8.1 起未改 lplugin 规则，只覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
+
+## v4.2.0：JavBus 图片改为带 Referer 正常回图（不再置空）
+
+旧版（v3.7.1～v4.1.0）把 `javbus.com` 的封面/缩略图识别为不可用并**置空丢弃**，因为裸请求返回 403。本次改为在**回图层补同源 Referer 取回原图**，封面、竖图、**详情页预览图**全部保留：
+
+- **根因**：JavBus 图片是防盗链——请求不带 `Referer` 时 `/pics/cover/*`、`/pics/sample/*` 都返回 403；带同源 `Referer: https://www.javbus.com/` + 浏览器 UA 即可正常 200（与 OpenAver、Jellyfin PhoenixAdult 等抓取器的图片代理方案一致）。
+- **改动**：`handleImage` 的 `serve()` 现在按域名决定请求头——`javbus.com` 图带 `Referer` + `User-Agent`，其他源保持原样；移除所有 `isBlockedImage()` 置空/过滤逻辑（改名 `isJavbusImage()` 仅用于判断是否补头）。
+- **效果**：手动匹配里选 JavBus 源、或自动刮削主源命中 JavBus 时，`posterThumb` / `cover` / 预览图不再为空；`ARM-738`、`BGN-040` 这类只有 JavBus 精确源的番号也能正常显示海报和预览图。
+- **缓存头不变**：回图仍是 `immutable` 长期缓存，由 SenPlayer 落盘，不重复请求 LOON。
+- 桩测试：javbus 图带 Referer+UA、其他源不带、javbus 预览图不再被过滤，全部通过；`node --check` 通过。
 
 ## v4.1.0：手动匹配默认带上 JavDB 结果
 
@@ -121,9 +131,11 @@ MetaTube 上游演员字段会混入非姓名内容，直接当演员名用会�
 
 ### 2. JavBus 源（如 BBI-174）没封面缩略图
 
-**原因：JavBus 图片防盗链**。实测 `https://www.javbus.com/pics/thumb/4hnf.jpg` 和 `.../pics/cover/4hnf_b.jpg` 直接 GET 都返回 **403**（HTML 挑战页），LOON 回图失败、SenPlayer 直连也加载不了，所以缩略图空。
+**原因：JavBus 图片防盗链**。实测 `https://www.javbus.com/pics/thumb/4hnf.jpg` 和 `.../pics/cover/4hnf_b.jpg` 裸请求 GET 都返回 **403**（HTML 挑战页），LOON 回图失败、SenPlayer 直连也加载不了，所以缩略图空。
 
-**修复**：识别 `javbus.com` 的封面/缩略图为不可用并置空，让跨源补图逻辑从精确命中的候选源（JAV321）借 DMM 官方图：`cover_url` → `bbi00174pl.jpg`、`thumb_url` → `bbi00174ps.jpg`（实测均 200）。预览图也过滤掉 javbus 域名的链接。老缓存里仍是 javbus 图的，回图时自动兜底改用预览图（DMM `jp-N.jpg`），不用重刮。
+**修复（v4.2.0 起）**：不再置空丢弃 JavBus 图，而是在回图层 `handleImage.serve()` 对 `javbus.com` 图片自动补 `Referer: https://www.javbus.com/` + 浏览器 UA，取回字节再回传（带 immutable 缓存头）。这样封面、竖图、详情页预览图都直接用 JavBus 原图显示，不再依赖跨源借图；只有 JavBus 精确源的番号（如 ARM-738、BGN-040）也能正常出图。
+
+>（旧行为 v3.7.1～v4.1.0：识别 `javbus.com` 图置空，让跨源补图从精确命中的候选源 JAV321 借 DMM 官方图 `bbi00174pl.jpg` / `bbi00174ps.jpg`，并过滤 javbus 预览图。该策略已由 v4.2.0 的 Referer 回图取代。）
 
 ### 3. ABP-984 没有竖屏封面缩略图
 
