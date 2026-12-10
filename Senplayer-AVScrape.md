@@ -1,7 +1,23 @@
-# Senplayer-AVScrape v4.2.0 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
+# Senplayer-AVScrape v4.2.1 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
 
 > **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v3.8.1 起未改 lplugin 规则，只覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
+
+## v4.2.1：详情预览图 302 修复 + 番号模糊命中不误取
+
+两个问题：
+
+**① 详情预览图失败**。MetaTube 的 JavBus 源 `preview_images` 实际是 DMM 的 `pics.dmm.co.jp/...jp-N.jpg`，这些 URL 会 **302 重定向**到 `pics.dmm.com` 实际 CDN。旧版回图 `serve()` 只认 `status===200`，302 被当失败，随即 302 回原 URL 让 SenPlayer 直连（同样拿不到）→ 详情里预览图全空。而 v4.2.0 修的封面/竖图是 javbus 域名 + Referer 直接 200，所以只有预览图挂。
+
+**修复**：`serve()` 在 LOON 端手动跟随 3xx（最多 3 跳防循环），跨域名时按新 URL 重算 Referer（javbus→DMM 不再误带 javbus Referer），跟到最终 200 字节再回传。
+
+**② KV-151 / XV-463 取错源、不兜底**。抓包实测：请求 `KV-151`，MetaTube `fallback=true` 返回 6 条全是模糊番号（KVDD-151、KKV-1151、NKKVR-151…），**无精确项**；旧版逻辑是"无精确项就保留模糊列表"，于是选了第一条 KVDD-151，且因为有结果就不触发 JavDB 兜底。`XV-463` 同理错取 PXVR-463。
+
+**修复**：
+- 搜索无精确番号时不再保留模糊结果，改为继续下一个查询词；所有词都无精确项时走 JavDB 兜底（`doSearch` 的 `idx>=terms.length` 分支）。
+- 增加**脏缓存自检**：命中缓存时若 `meta.code` 能解析出番号且明确与查询不符（KV-151 缓存成 KVDD-151），自动删掉缓存重新刮。这样即使之前已写入错片缓存，升级后重开也会自动纠正，无需手动清缓存。
+
+桩测试 10 项全通过（3xx 跟随/跨域名 Referer/JavDB 兜底/有精确项不误伤/脏缓存清除）；`node --check` 通过。
 
 ## v4.2.0：JavBus 图片改为带 Referer 正常回图（不再置空）
 
