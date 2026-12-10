@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.1.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.2.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -53,6 +53,9 @@
 //           manualSearchSources 拉完 MetaTube 全部精确源后，无条件再抓一次 JavDB 追加为 [JavDB] 候选，
 //           用户可在多个源之间自由选择；JavDB 抓取失败则保持 MetaTube 源列表不变。自动刮削的 JavDB
 //           兜底逻辑不变（仍仅在 MetaTube 全部无结果时触发）。
+//   v4.2.0：JavBus 图片不再置空丢弃。javbus.com 是防盗链 403——请求带同源 Referer 即可正常 200，
+//           故改为在图片回图(handleImage)时按域名补 Referer + UA 取回字节，封面/竖图/详情页预览图
+//           全部保留；移除 isBlockedImage 的各处置空与过滤逻辑。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -660,11 +663,20 @@ function getActorJSON(path, cb) {
   doRequest(path, cb, 3000);
 }
 
-// ---------- 图片可用性/竖版海报修正（v3.7.1） ----------
-// javbus.com 图片有防盗链：实测 /pics/cover/*_b.jpg 与 /pics/thumb/*.jpg 直接 GET 均 403，
-// LOON 回图拿不到、SenPlayer 直连也加载不了，故视为不可用，改从候选源借 DMM 图。
-function isBlockedImage(url) {
+// ---------- 图片防盗链/竖版海报修正（v4.2.0） ----------
+// javbus.com 图片有防盗链：请求不带 Referer 时 /pics/cover/*、/pics/sample/* 均 403；
+// 带同源 Referer(https://www.javbus.com/) + 浏览器 UA 即可正常 200（与主流抓取器代理方案一致）。
+// v4.2.0 起不再置空丢弃，改为在回图(handleImage)时按域名补 Referer 取回字节。
+function isJavbusImage(url) {
   return !!url && /javbus\.com/i.test(String(url));
+}
+// 回图请求头：javbus 防盗链图补同源 Referer + UA；其他源保持原样（空 headers）。
+function imageHeaders(url) {
+  if (!isJavbusImage(url)) return {};
+  return {
+    'Referer': 'https://www.javbus.com/',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+  };
 }
 // DMM 的 *pl.jpg 是横版封面，*ps.jpg 才是竖版海报。
 // FANZA 详情接口常把 thumb_url 也给成 pl.jpg（搜索结果里却是 ps.jpg），导致海报位显示横图。
@@ -753,7 +765,7 @@ function mapMovieInfo(m, code) {
     director: String(m.director || '').trim(),
     cover: cover,
     posterThumb: thumb,                  // 竖图优先（DMM ps 图）
-    previews: pick(m.preview_images).filter(function (u) { return !isBlockedImage(u); }),
+    previews: pick(m.preview_images),  // v4.2.0：javbus 预览图带 Referer 回图，不再过滤
     actorImages: {},                     // 由 fetchActorAvatars 补全（/v1/actors/search）
     slug: String(m.provider || '') + '/' + String(m.id || ''),
     detailUrl: String(m.homepage || ''),
@@ -857,9 +869,7 @@ function fetchMetaTube(code, raw, cb) {
         if (!meta.posterThumb && first.thumb_url) meta.posterThumb = first.thumb_url;
         // v3.7.1：FANZA 详情把 thumb_url 给成横版 pl.jpg，转成竖版 ps.jpg 才有海报缩略图。
         meta.posterThumb = dmmPortrait(meta.posterThumb);
-        // v3.7.1：javbus.com 图片 403，置空后由下面的候选源补图（借 DMM 的图）。
-        if (isBlockedImage(meta.cover)) { log('drop blocked cover ' + code + ' ' + meta.cover); meta.cover = ''; }
-        if (isBlockedImage(meta.posterThumb)) { log('drop blocked thumb ' + code + ' ' + meta.posterThumb); meta.posterThumb = ''; }
+        // v4.2.0：javbus.com 图不再置空——回图层已自动补 Referer，原图可正常显示。
         // 主源缺预览图时，从搜索结果的其他候选源借（如 ABP-984：FANZA 无预览图，MGS/JAV321 有 13 张）。
         // 只借图片，不动主源的标题/简介/演员；最多查 2 个候选，失败静默跳过，不拖慢主流程。
         const fillPreviews = function (done) {
@@ -883,16 +893,15 @@ function fetchMetaTube(code, raw, cb) {
               if (cs === 200 && co && co.data) {
                 const cm = co.data;
                 if ((!meta.previews || !meta.previews.length) && cm.preview_images && cm.preview_images.length) {
-                  const usable = pickStrings(cm.preview_images).filter(function (u) { return !isBlockedImage(u); });
+                  const usable = pickStrings(cm.preview_images);  // v4.2.0：javbus 图可带 Referer 回图，不再排除
                   if (usable.length) {
                     meta.previews = usable;
                     log('preview filled from ' + c.provider + '/' + c.id + ' n=' + meta.previews.length + ' | ' + code);
                   }
                 }
-                if (!meta.cover && cm.cover_url && !isBlockedImage(cm.cover_url)) { meta.cover = cm.cover_url; log('cover filled from ' + c.provider + ' | ' + code); }
+                if (!meta.cover && cm.cover_url) { meta.cover = cm.cover_url; log('cover filled from ' + c.provider + ' | ' + code); }
                 if (!meta.posterThumb && (cm.thumb_url || cm.cover_url)) {
-                  const candThumb = dmmPortrait(cm.thumb_url || cm.cover_url);
-                  if (!isBlockedImage(candThumb)) meta.posterThumb = candThumb;
+                  meta.posterThumb = dmmPortrait(cm.thumb_url || cm.cover_url);
                 }
               }
               if (--left <= 0) finish();
@@ -1145,10 +1154,8 @@ function manualSearchSources(code, cb) {
       const key = x.provider + '|' + x.id;
       if (seen[key]) return;
       seen[key] = 1;
-      let cover = dmmPortrait(x.cover_url || '');
-      let thumb = dmmPortrait(x.thumb_url || '');
-      if (isBlockedImage(cover)) cover = '';
-      if (isBlockedImage(thumb)) thumb = '';
+      const cover = dmmPortrait(x.cover_url || '');
+      const thumb = dmmPortrait(x.thumb_url || '');
       sources.push({
         provider: x.provider, sid: String(x.id), title: x.title || code,
         releaseDate: x.release_date || '', score: x.score,
@@ -1201,8 +1208,7 @@ function manualGetMetaFromSource(code, provider, sid, cb) {
     if (!meta.cover && obj.data.cover_url) meta.cover = dmmPortrait(obj.data.cover_url);
     if (!meta.posterThumb && obj.data.thumb_url) meta.posterThumb = dmmPortrait(obj.data.thumb_url);
     meta.posterThumb = dmmPortrait(meta.posterThumb);
-    if (isBlockedImage(meta.cover)) meta.cover = '';
-    if (isBlockedImage(meta.posterThumb)) meta.posterThumb = '';
+    // v4.2.0：javbus 图不再置空，回图层补 Referer 正常显示。
     movieSet(code + '|' + provider + '|' + sid, meta);
     use(meta);
   });
@@ -1410,8 +1416,6 @@ function fetchJavDBFallback(code, raw, cb) {
           if (!meta) return tryTerm();
           if (!meta.posterThumb && posterThumb) meta.posterThumb = jdbThumb(posterThumb) || posterThumb;
           meta.posterThumb = dmmPortrait(meta.posterThumb);
-          if (isBlockedImage(meta.cover)) meta.cover = '';
-          if (isBlockedImage(meta.posterThumb)) meta.posterThumb = '';
           cleanMetaActors(meta);
           log('jdb fallback hit ' + code + ' @' + base);
           cb(meta);
@@ -1605,15 +1609,13 @@ function handleImage() {
   }
   if (target) {
     const cover = target;
+    // v4.2.0：javbus 图已改为带 Referer 回图，不再需要「改用预览图兜底」；
+    // 保留 cover 作为海报取图失败时的常规 fallback（302 前再试一次另一张图）。
     let fallback = isPoster && hit && hit.meta && hit.meta.cover && hit.meta.cover !== cover ? hit.meta.cover : null;
-    // 老缓存里若海报仍是 javbus 403 图，兜底改用预览图（DMM jp 图），不再 302 出空图。
-    if (isPoster && isBlockedImage(cover) && hit && hit.meta) {
-      const pv = (hit.meta.previews || []).filter(function (u) { return !isBlockedImage(u); });
-      if (pv.length && pv[0] !== cover) fallback = pv[0];
-    }
     log('image serve ' + code + (m[2] === 'a' ? ' actor' : ''));
+    // v4.2.0：javbus 图带同源 Referer + UA 回图（防盗链），其他源不带头。
     const serve = function (u) {
-      $httpClient.get({ url: u, 'binary-mode': true }, function (err, resp, data) {
+      $httpClient.get({ url: u, 'binary-mode': true, headers: imageHeaders(u) }, function (err, resp, data) {
         if (!err && resp && resp.status === 200 && data && data.length) {
           log('image bytes ' + code + ' ' + data.length);
           // 长期 immutable 缓存头，让 SenPlayer 把图缓存/落盘到本地，
@@ -1844,13 +1846,13 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.1.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.2.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
     ' | alias=' + (ALIAS_ENABLED ? 'ON' : 'OFF') +
     ' | concurrency=' + MT_CONCURRENCY + ' gap=' + MIN_GAP_MS + '~' + (MIN_GAP_MS + GAP_JITTER_MS) + 'ms' +
-    ' | cache=sharded-v11 | revision=31 | image=immutable-1y');
+    ' | cache=sharded-v11 | revision=31 | image=immutable-1y | javbusReferer=ON');
 
 // ============ 顶层分发 ============
 const reqUrl = String(($request && $request.url) || '');
