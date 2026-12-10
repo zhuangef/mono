@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.2.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.2.1 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -56,6 +56,9 @@
 //   v4.2.0：JavBus 图片不再置空丢弃。javbus.com 是防盗链 403——请求带同源 Referer 即可正常 200，
 //           故改为在图片回图(handleImage)时按域名补 Referer + UA 取回字节，封面/竖图/详情页预览图
 //           全部保留；移除 isBlockedImage 的各处置空与过滤逻辑。
+//   v4.2.1：① 回图手动跟随 3xx 重定向（DMM jp-N.jpg 预览图 302 到 pics.dmm.com，旧版当失败）；
+//           ② 搜索无精确番号时不再保留模糊结果，改为继续下一查询词并最终走 JavDB 兜底
+//           （避免 KV-151 错取 KVDD-151、XV-463 错取 PXVR-463 且不兜底）。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -848,13 +851,17 @@ function fetchMetaTube(code, raw, cb) {
       }
       // v3.7.1：fallback=true 会把数据库中「模糊命中」的其他番号也带回来
       //（实测查 BBI-174 会混入 ENDX-56x / NPS-4xx）。只保留番号精确匹配的项：
-      // 既避免取错主源，也避免补预览图时从无关影片借图。没有精确项时保留原列表兜底。
+      // 既避免取错主源，也避免补预览图时从无关影片借图。
+      // v4.2.1：没有精确项时不再保留模糊列表——否则查 KV-151 会错取 KVDD-151、
+      // 查 XV-463 错取 PXVR-463，且不触发 JavDB 兜底。改为继续下一个查询词，
+      // 所有词都无精确项时走 JavDB 兜底（见 doSearch 的 idx>=terms.length 分支）。
       const exact = list.filter(function (x) { return x && normalizeCode(x.number) === code; });
       if (exact.length) {
         if (exact.length < list.length) log('search filtered ' + code + ' exact=' + exact.length + '/' + list.length);
         list = exact;
       } else {
-        log('search no exact number ' + code + ' -> keep ' + list.length + ' fuzzy result(s)');
+        log('search no exact number ' + code + ' -> skip ' + list.length + ' fuzzy result(s), next term/javdb');
+        return doSearch(idx + 1);
       }
       // 沿用服务端返回顺序（MetaTube 前端同样取 FirstOrDefault）
       const first = list[0];
@@ -1614,9 +1621,24 @@ function handleImage() {
     let fallback = isPoster && hit && hit.meta && hit.meta.cover && hit.meta.cover !== cover ? hit.meta.cover : null;
     log('image serve ' + code + (m[2] === 'a' ? ' actor' : ''));
     // v4.2.0：javbus 图带同源 Referer + UA 回图（防盗链），其他源不带头。
-    const serve = function (u) {
+    // v4.2.1：手动跟随 3xx 重定向——DMM 预览图(jp-N.jpg)常 302 到 pics.dmm.com 实际 CDN，
+    //         旧版非 200 就 302 回原 URL 让 SenPlayer 直连（同样拿不到），详情预览图全挂。
+    //         改为在 LOON 端跟到最终字节再回传；跨域名时按新 URL 重算 Referer。
+    const serve = function (u, redirects) {
+      const hops = redirects || 0;
       $httpClient.get({ url: u, 'binary-mode': true, headers: imageHeaders(u) }, function (err, resp, data) {
-        if (!err && resp && resp.status === 200 && data && data.length) {
+        const st = resp && resp.status;
+        // 3xx 跟随：取 Location 重新请求（最多 3 跳，防循环）。
+        if (!err && resp && st >= 300 && st < 400 && hops < 3) {
+          let loc = resp.headers && (resp.headers.Location || resp.headers.location);
+          if (loc) {
+            // 相对 Location 补成绝对地址（LOON JSC 不保证有 URL 构造器）。
+            if (/^\/\//.test(loc)) loc = (String(u).match(/^https?:/i) || ['https:'])[0] + loc;
+            else if (/^\//.test(loc)) loc = (String(u).match(/^https?:\/\/[^/]+/i) || [''])[0] + loc;
+            if (loc !== u) return serve(loc, hops + 1);
+          }
+        }
+        if (!err && resp && st === 200 && data && data.length) {
           log('image bytes ' + code + ' ' + data.length);
           // 长期 immutable 缓存头，让 SenPlayer 把图缓存/落盘到本地，
           // 之后浏览不再请求 LOON；只有 SenPlayer 清掉自身图片缓存才重新触发回图。
@@ -1627,12 +1649,12 @@ function handleImage() {
           };
           return $done({ response: { status: 200, headers: headers, body: data } });
         }
-        if (fallback && u !== fallback) return serve(fallback);
-        log('image fetch failed ' + code);
+        if (fallback && u !== fallback) return serve(fallback, 0);
+        log('image fetch failed ' + code + ' status=' + st);
         $done({ response: { status: 302, headers: { Location: u }, body: '' } });
       });
     };
-    serve(cover);
+    serve(cover, 0);
     return;
   }
   log('image no cover ' + code);
@@ -1676,7 +1698,15 @@ function handleResponse() {
     if (seen[ci.code]) return;
     seen[ci.code] = 1;
     const hit = movieGet(ci.code);
-    if (hit) metas[ci.code] = hit;
+    // v4.2.1：脏缓存自检——老版本"无精确项时保留模糊结果"会把 KVDD-151 当成 KV-151
+    // 写进缓存。命中缓存时若 meta.code 能解析出番号且明确与查询不符，丢掉重刮。
+    // 解析不出时信任缓存（避免 JavDB/特殊格式 meta 被反复误删）。
+    const hitCode = hit && normalizeCode(hit.code || (hit.slug || '').split('/').pop());
+    if (hit && hitCode && hitCode !== ci.code) {
+      log('drop stale cache ' + ci.code + ' -> ' + hitCode);
+      storeDelete(CACHE_PREFIX + ci.code);
+      toFetch.push(ci.code);
+    } else if (hit) metas[ci.code] = hit;
     else toFetch.push(ci.code);
   });
 
@@ -1846,7 +1876,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.2.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.2.1 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
