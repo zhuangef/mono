@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.2.5 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.2.6 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -72,6 +72,9 @@
 //   v4.2.5：兼容新版 SenPlayer 的 match/batch 请求结构 items[].members[]（type=tv, episode=N）——
 //           番号与 member.id 都挂在 member 上，旧代码只认 item 上的字段导致全部跳过、根本不进源搜索。
 //           现在逐 member 识别番号、member.id 对应 results[].id，老结构仍兼容。
+//   v4.2.6：JavBus 预览图改为优先用 #sample-waterfall/a 的 href 大图（高质量），
+//           探测失效（302 到 now_printing / 404 / 超时）才降级用同 <a> 内 pics/sample 缩略图；
+//           自动刮削 + 手动匹配都走 fetchJavbusSamples。解析不到配对则退回整页扫 sample。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -966,8 +969,8 @@ function fetchMetaTube(code, raw, cb) {
             });
           });
         };
-        // v4.2.2：JavBus 源的 DMM jp-N.jpg 预览图多为失效占位图，改从 javbus 详情页抓
-        // #sample-waterfall 里可正常显示的 pics/sample 图覆盖（带 Referer 回图）。
+        // v4.2.6：JavBus 预览图优先用 #sample-waterfall/a 的 href 大图，探测失效
+        // （302 到 now_printing）才降级用 pics/sample 缩略图（自动刮削+手动匹配同走此逻辑）。
         const fixJavbusPreview = function (done) {
           const isJavbus = /^JavBus\//i.test(meta.slug || '') || /javbus\.com/i.test(meta.detailUrl || '');
           if (!isJavbus) return done();
@@ -1286,7 +1289,7 @@ function manualGetMetaFromSource(code, provider, sid, cb) {
     if (!meta.posterThumb && obj.data.thumb_url) meta.posterThumb = dmmPortrait(obj.data.thumb_url);
     meta.posterThumb = dmmPortrait(meta.posterThumb);
     // v4.2.0：javbus 图不再置空，回图层补 Referer 正常显示。
-    // v4.2.2：JavBus 源抓详情页 sample 图覆盖失效的 DMM jp 预览图。
+    // v4.2.6：JavBus 优先用 href 大图，失效才降级 sample 缩略图。
     const finishManual = function () {
       movieSet(code + '|' + provider + '|' + sid, meta);
       use(meta);
@@ -1467,11 +1470,10 @@ function jdbPageBad(status, text) {
   if (/type=["']password["']/i.test(t) && !/href=["']\/v\/[A-Za-z0-9]+/i.test(t)) return true;
   return false;
 }
-// v4.2.2：JavBus 详情预览图修复。
-// MetaTube 的 javbus provider 抓的是 #sample-waterfall/a 的 href（点开的大图，指向 DMM jp-N.jpg），
-// 而 javbus 详情页真正能显示的缩略图是 <img src> 的 /pics/sample/*.jpg。服务端返回的 20 张 DMM jp
-// 大图常已失效（302 到 now_printing 占位图），故对 JavBus 源改从详情页抓 sample 图覆盖。
-// 传入 callback 抓到的 sample URL 数组（可能为空），失败静默。
+// v4.2.6：JavBus 详情预览图——优先用 #sample-waterfall/a 的 href（点开的大图，质量高），
+// 探测到该大图失效（302 到 now_printing 占位图 / 404 / 超时）时，才降级用同 <a> 内
+// <img src> 的 pics/sample/*.jpg（javbus 页面可正常显示的缩略图）。自动刮削 + 手动匹配都走这里。
+// 解析不到配对时退回整页扫 pics/sample（v4.2.2 行为）。callback 返回最终 URL 数组，失败静默。
 function fetchJavbusSamples(homepage, cb) {
   if (!homepage || !/javbus\.com/i.test(String(homepage))) return cb([]);
   const headers = {
@@ -1482,31 +1484,85 @@ function fetchJavbusSamples(homepage, cb) {
     'Cookie': 'dv=1; existmag=all; age=verified'
   };
   let done = false;
-  const finish = function (arr) { if (!done) { done = true; cb(arr || []); } };
-  later(finish, 6000); // 超时兜底：抓不到就用原 DMM 预览图，绝不卡住主流程
+  const finish = function (arr) {
+    if (done) return;
+    done = true;
+    cb((arr || []).filter(function (u) { return !!u; }));
+  };
+  later(finish, 12000); // 整体超时兜底：抓不到就用原 DMM 预览图，绝不卡住主流程
+  const origin = (String(homepage).match(/^(https?:\/\/[^/]+)/i) || ['https://www.javbus.com'])[0];
+  const abs = function (u) {
+    u = String(u || '').replace(/&amp;/g, '&').trim();
+    if (/^\/\//.test(u)) return 'https:' + u;
+    if (/^\//.test(u)) return origin + u;
+    return u;
+  };
+  // 探测单个大图是否可用：200+字节(或 3xx 到非占位 CDN) 视为有效；
+  // 302 到 now_printing / 4xx / 超时视为失效 -> 用 sample 缩略图。
+  const probeBig = function (u, cb2) {
+    let settled = false;
+    const done2 = function (ok) { if (!settled) { settled = true; cb2(ok); } };
+    later(function () { done2(false); }, 5000);
+    try {
+      $httpClient.get({ url: u, 'binary-mode': true, headers: imageHeaders(u), timeout: 4000 }, function (err, resp, data) {
+        if (err || !resp) return done2(false);
+        const st = resp.status;
+        const loc = (resp.headers && (resp.headers.Location || resp.headers.location)) || '';
+        if (st >= 300 && st < 400 && loc) {
+          // 302 到 now_printing 占位图 = 失效；其余 3xx（如到 pics.dmm.com CDN）交给回图层跟随，算有效。
+          if (/now_printing|now-printing|nowprinting|now_print/i.test(loc)) return done2(false);
+          return done2(true);
+        }
+        done2(st === 200 && !!(data && data.length));
+      });
+    } catch (e) { done2(false); }
+  };
+
   try {
-    $httpClient.get({ url: String(homepage), headers: headers, timeout: 5000 }, function (err, resp, data) {
+    $httpClient.get({ url: String(homepage), headers: headers, timeout: 6000 }, function (err, resp, data) {
       if (err || !resp || resp.status !== 200 || !data) return finish([]);
       const html = String(data);
-      const out = [];
+      // 解析每个 <a href="大图"> ... <img src=".../pics/sample/xxx.jpg"> ... </a> 配对。
+      // pics/sample 路径只用于预览图、不会混入封面/头像，故扫整页即可（比按 div 边界截取更稳）。
+      const pairs = [];
       const seen = {};
-      // javbus 详情页缩略图：<div id="sample-waterfall"> 内 <a ...><img src=".../pics/sample/xxx.jpg">
-      // 直接抓整页所有 pics/sample 路径（该路径只用于预览图，不会混进封面/头像），
-      // 比按 div 边界截取更稳（sample-waterfall 内有嵌套 div，按 </div> 截会漏图）。
-      const scope = html;
-      const origin = (String(homepage).match(/^(https?:\/\/[^/]+)/i) || ['https://www.javbus.com'])[0];
-      // 抓所有指向 pics/sample 的 URL（绝对或相对路径）
-      const re = /(?:https?:\/\/[^"'\s<>]+)?\/pics\/sample\/[^"'\s<>]+\.(?:jpg|jpeg|webp)/gi;
-      let m;
-      while ((m = re.exec(scope)) !== null) {
-        let u = m[0];
-        if (/^\/\//.test(u)) u = 'https:' + u;
-        else if (/^\//.test(u)) u = origin + u;
-        if (seen[u]) continue;
-        seen[u] = 1;
-        out.push(u);
+      const aRe = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+      let am;
+      while ((am = aRe.exec(html)) !== null) {
+        const im = am[2].match(/<img\b[^>]*src=["']([^"']+)["']/i);
+        if (!im) continue;
+        const big = abs(am[1]);
+        const samp = abs(im[1]);
+        if (!/\.(jpg|jpeg|webp)(?:\?|$)/i.test(big)) continue;
+        if (!/\/pics\/sample\//i.test(samp) || !/\.(jpg|jpeg|webp)(?:\?|$)/i.test(samp)) continue;
+        if (seen[big]) continue;
+        seen[big] = 1;
+        pairs.push({ big: big, sample: samp });
       }
-      finish(out);
+      // 解析不到配对：退回整页扫 pics/sample（v4.2.2 行为）
+      if (!pairs.length) {
+        const out = [];
+        const seen2 = {};
+        const re = /(?:https?:\/\/[^"'\s<>]+)?\/pics\/sample\/[^"'\s<>]+\.(?:jpg|jpeg|webp)/gi;
+        let m;
+        while ((m = re.exec(html)) !== null) {
+          const u = abs(m[0]);
+          if (seen2[u]) continue;
+          seen2[u] = 1;
+          out.push(u);
+        }
+        return finish(out);
+      }
+      // 逐张探测大图，失效则用对应 sample 缩略图；最多 20 张、整体 12s 超时兜底。
+      const list = pairs.slice(0, 20);
+      const out = new Array(list.length);
+      let pending = list.length;
+      list.forEach(function (p, i) {
+        probeBig(p.big, function (ok) {
+          out[i] = ok ? p.big : p.sample;
+          if (--pending <= 0) finish(out);
+        });
+      });
     });
   } catch (e) { finish([]); }
 }
@@ -2021,7 +2077,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.2.5 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.2.6 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
