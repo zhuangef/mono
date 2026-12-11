@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.3.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.4.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
