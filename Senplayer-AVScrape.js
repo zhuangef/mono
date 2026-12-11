@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.2.8 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.2.9 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -79,6 +79,9 @@
 //           状态一致，第一张有效则整批用大图、失效则整批降级 sample，省去 19 次多余探测请求。
 //   v4.2.8：JavDB 源只保留女演员——用 ♀ 符号/红色字体 class 判定女演员，丢弃男演员；
 //           一个女演员都识别不到时降级退回全演员，避免页面结构变化导致漏数据。
+//   v4.2.9：统一手动匹配与自动刮削的实体身份——手动匹配 entityKey 从「hash(番号|源)」
+//           改回「hash(番号)」，与自动刮削一致，消除同一番号双实体（删除不干净、再次刮削
+//           「已匹配跳过」但媒体库无数据）。result.id 仍用源伪 id 供点选、revision 仍按源区分。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -1767,11 +1770,12 @@ function handleManualMedia() {
     ids.forEach(function (id) {
       const rec = hits[id], meta = metas[id];
       if (!meta) return;
-      // v3.9.0：entityKey 直接用该源的伪 id（与 results[0].id / 搜索 providerId 三者一致），
-      // 旧映射（无 provider）走 forceCode 番号 hash 兼容。
-      const built = (rec.provider && rec.sid)
-        ? buildEntity(meta, { language: rec.lang || 'zh-CN' }, undefined, Number(id))
-        : buildEntity(meta, { language: rec.lang || 'zh-CN' }, rec.code);
+      // v4.2.9：统一 entityKey 基准为「番号 hash」，与自动刮削完全一致。
+      // 此前手动匹配用 hash(番号|provider|源id)，同一番号在 SenPlayer 里会同时存在两套实体身份
+      //（自动刮削 A=hash(番号) / 手动匹配 B=hash(番号|源)），删除时只清其一、再次刮削因残留
+      // 映射被判「已匹配跳过」却无数据。现在无论自动/手动都用同一 id（番号 hash）。
+      // 注意：源伪 id 仍用于 result.id（用户点选、请求定位）与 revision 基准（换源可刷新），仅实体身份统一。
+      const built = buildEntity(meta, { language: rec.lang || 'zh-CN' }, rec.code);
       const imgs = built.images || {};
       const images = {
         poster: tmdbToV2(imgs.poster), backdrop: tmdbToV2(imgs.backdrop),
@@ -1803,7 +1807,15 @@ function handleManualMedia() {
         if (String(data.results[i] && data.results[i].id) === id) { result = data.results[i]; break; }
       }
       if (!result) { result = { id: id }; data.results.push(result); }
+      // v4.2.9：清掉该伪 id 此前写入的「源 hash」实体（如果存在），避免同一番号残留双实体
+      // 导致 SenPlayer 删除不干净、再次刮削「已匹配跳过」。旧基准 = hash(番号|provider|源id)。
+      const oldEntityKey = result.entityKey || ('tmdb:movie:' + id + ':' + (rec.lang || 'zh-CN'));
+      if (oldEntityKey !== built.entityKey && data.entities[oldEntityKey]) {
+        const stillUsed = data.results.some(function (r) { return r !== result && r && r.entityKey === oldEntityKey; });
+        if (!stillUsed) { delete data.entities[oldEntityKey]; log('manual drop old entity ' + oldEntityKey + ' -> ' + built.entityKey); }
+      }
       result.entityKey = built.entityKey;
+      if (!result.source) result.source = 'identity_mapping'; // v4.2.9：与自动刮削一致
       if (!result.cache) result.cache = { state: 'miss' };
       replaced++;
     });
@@ -2109,7 +2121,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.2.8 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.2.9 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
