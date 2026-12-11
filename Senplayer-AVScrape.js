@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.4.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.4.1 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -98,6 +98,18 @@
 //           （与自动刮削同一身份），components 用数组/index、图片用原始 $tmdb；v2 下保持
 //           源伪 id + 字典/revision + tmdbToV2（4.zip 已验证）；不再强制改 transportVersion。
 //           同时去掉伪id映射 24h 过期、状态页清缓存不再删身份映射，降低映射丢失概率。
+//   v4.4.1：实验性修复「手动匹配过的影片再次自动刮削仍提示跳过已匹配」。
+//           a~e 五包抓包证据：删 SenPlayer 缓存后再刮，capD 的 match/batch 请求里
+//           SHKD-415 整个消失（客户端在发请求之前就判定『已匹配』跳过，脚本收不到该请求），
+//           capE 只有它的 media/batch 详情请求。对比 capA(自动,可重刮) 与 capC/E(手动,被跳过)
+//           的 result：唯一可干预差异是 source(tmdb vs identity_mapping) 与
+//           cache.state(miss vs stale)。实验：把手动匹配 result 无条件改成 tmdb+miss，
+//           模拟「全新刮削结果」，降低客户端据 stale 判『已有缓存/已匹配』的概率。
+//           这两项仅为 result 元数据标记，不影响 entityKey/components/entity 定位结构，
+//           对已验证的 v2(4.zip)/v3(cap5/6) 保存零影响。
+//           ⚠️ 根本限制：若 SenPlayer 客户端在 match/batch 请求发出之前就跳过（capD 已证实），
+//           脚本作为被动 HTTP 拦截器无法强制其重刮；需在 SenPlayer 端对该影片执行一次
+//           『取消匹配/清除元数据』解除本地匹配状态，本改动才能让它重新走干净刮削流程。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -1861,8 +1873,15 @@ function handleManualMedia() {
         if (!stillUsed) { delete data.entities[oldEntityKey]; log('manual drop stale entity ' + oldEntityKey); }
       }
       result.entityKey = built.entityKey;
-      if (!result.source) result.source = 'identity_mapping';
-      if (!result.cache) result.cache = { state: 'miss' };
+      // v4.4.1 实验：把手动匹配 result 的 source/cache.state 对齐成「自动刮削」形态。
+      // 抓包对比：capA 自动刮削 result = {source:'tmdb', cache.state:'miss'}（能重刮）；
+      //          capC/E 手动匹配原始 result = 无 source、cache.state:'stale'（再次刮被跳过）。
+      // 假设 SenPlayer 把 cache.state=stale 当作「已有陈旧缓存/已匹配」从而在下一轮跳过重刮。
+      // 这里无条件改成 tmdb + miss，让它看起来是一次全新的刮削结果。
+      // 注意：source/cache 都只是 result 的元数据标记，不参与 entityKey/components/entity 定位，
+      //       对 4.zip(v2 保存)、cap5/6(v3 保存) 已验证的结构零影响，低风险且可随时回退。
+      result.source = 'tmdb';
+      result.cache = { state: 'miss' };
       replaced++;
     });
     if (!replaced) { log('manual media no replacement'); return $done({}); }
@@ -2168,7 +2187,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.4.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.4.1 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
