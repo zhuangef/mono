@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.5.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.6.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -19,9 +19,12 @@
 //           DMM thumb 横版 pl.jpg 转竖版 ps.jpg；javbus.com 图片 403 时从候选源借 DMM 图；
 //           演职人员栏演员名保留日文原文（不翻译）。
 //   v3.7.2：演职人员栏导演名也保留原文（与演员栏一致，不翻译）。
-//   v3.7.3：默认关闭 DeepL 翻译（DEEPL_ENABLED=false），不向任何第三方上传文本、清空明文 key；
+//   v3.7.3：默认关闭 DeepL 翻译，不向任何第三方上传文本、清空明文 key；
 //           即使旧缓存里已有译文也不再显示，标题/简介/类别全部保留日文原文。
-//           如需重新开启：把 DEEPL_ENABLED 改回 true 并填入自己的 DEEPL_KEY。
+//   v4.6.0：新增 B站 Index-Translate 免费公网 API（免 key、OpenAI 兼容、35B-A3B、日译中），
+//           取代默认关闭且无 key 的 DeepL 成为默认翻译后端；TRANSLATE_BACKEND 可选 index/deepl/off。
+//           用「N| 逐行锚定」一次翻多条并精确对齐，复用原有译文缓存/并发/失败降级；
+//           关闭时(off)仍忽略旧缓存译文、不上传文本。注意 index 会把公开元数据上传公网第三方。
 //   v3.7.6：标题 = 番号 + 标题 + 分类；SenPlayer 简介弹窗会自拼 [title] 在 overview 前，
 //           故 overview 不放番号+标题，只留 片商：X；系列：X；简介：summary，避免重复。
 //   v3.7.8：summary 含换行时压成单行再拼进 overview（中日文断行直接接上，西文断行补空格，<br> 去掉）。
@@ -127,22 +130,29 @@ const MT_CONCURRENCY = 5;
 //   默认 150~300ms（原 400~700ms）；若后端偶发 429/503，调大这两个值。
 const MIN_GAP_MS = 150;
 const GAP_JITTER_MS = 150;
-// ---- DeepL 翻译（v3.7，v3.7.3 起默认关闭） ----
-// 默认关闭：不向任何第三方上传文本，标题/简介/类别全部保留日文原文。
-// 如需开启：把 DEEPL_ENABLED 改回 true，并在 DEEPL_KEY 填入你自己的 key（不要提交到公开仓库）。
-// - 把 MetaTube 返回的日文 标题 / 简介里的片商·系列·导演·演员 / 类别标签 翻成简体中文。
-// - 免费 API key 以 :fx 结尾，端点必须用 api-free.deepl.com；付费 key 把 DEEPL_API 改成 api.deepl.com。
-// - 强制 source_lang=JA：实测自动检测会把「虎山円光」这类日文人名误判成中文而不翻译。
-// - 翻译结果按番号分片缓存（meta._i18n），同一部片只翻译一次；失败自动保留原文，不阻断刮削。
-const DEEPL_ENABLED = false;
-const DEEPL_KEY = '';  // 已清空：如重新开启请填入自己的 key
+// ---- 翻译（v3.7 DeepL / v4.6.0 新增 B站 Index-Translate 免费 API） ----
+// TRANSLATE_BACKEND：'index'=B站免费API(默认) / 'deepl'=DeepL / 'off'=关闭。
+//   'off' 时不向任何第三方上传文本，标题/简介/类别保留日文原文，且忽略旧缓存译文。
+// - 把 MetaTube 返回的日文 标题 / 片商·系列·导演·演员 / 类别标签 翻成简体中文。
+// - 译文按番号分片缓存（meta._i18n），同一部片只翻译一次；失败保留原文，不阻断刮削。
+// B站 Index-Translate（https://github.com/bilibili/Index-Translate）：
+//   免费公网、免 key、OpenAI 兼容；35B-A3B 旗舰，覆盖 150 语种含日语。
+//   端点 chat/completions；用「N| 逐行锚定」提示词一次翻多条并精确对齐。
+//   注意：这是公网第三方服务，开启后会把公开元数据(番号/片商/演员等)上传。
+const TRANSLATE_BACKEND = 'index';    // 'index' | 'deepl' | 'off'
+const INDEX_API = 'https://index-translate.bilibili.com/v1/chat/completions';
+const INDEX_MODEL = 'Index-Translate-35B-A3B';
+const INDEX_TARGET = '简体中文';       // 目标语言（写在提示词里）
+const INDEX_BATCH = 30;               // 单次请求最多文本条数（逐行锚定，不宜过大）
+// DeepL（保留兼容：TRANSLATE_BACKEND='deepl' 时启用，需自己填 key）
+const DEEPL_KEY = '';                 // DeepL 明文 key：不提交公开仓库
 const DEEPL_API = 'https://api-free.deepl.com/v2/translate';
-const DEEPL_TARGET = 'ZH-HANS';       // ZH-HANS=简体 / ZH-HANT=繁体 / ZH=不区分
-const DEEPL_SOURCE = 'JA';            // 留空 '' 则自动检测（不推荐，日文人名会误判）
-const DEEPL_BATCH = 50;               // 单次请求最多文本条数（DeepL 单请求 128KiB 上限）
-const DEEPL_CONCURRENCY = 3;          // 同时发出的 DeepL 请求数（避免免费账户 429）
-const DEEPL_MIN_GAP_MS = 120;         // 相邻 DeepL 请求最小间隔
-const DEEPL_TIMEOUT_MS = 15000;       // 单次翻译超时
+const DEEPL_TARGET = 'ZH-HANS';       // 译文缓存 key（两个后端共用该槽位）
+const DEEPL_SOURCE = 'JA';            // DeepL 强制源语言，避免日文人名误判成中文
+const DEEPL_BATCH = 50;               // DeepL 单请求文本条数上限
+const TRANS_CONCURRENCY = 3;          // 同时发出的翻译请求数（避免被风控/限流）
+const TRANS_MIN_GAP_MS = 120;         // 相邻翻译请求最小间隔
+const TRANS_TIMEOUT_MS = 30000;       // 单次翻译超时（大模型 30s 更稳）
 // ---- 演员名归一（v3.7.14，自建别名表） ----
 // 同一演员的不同名字（曾用名/日文原名等）统一显示为自建表中的规范名（JavDB 显示名，中文名）。
 // 别名表 actor-aliases.txt 与插件同仓库（JavDB 有码+无码演员列表批量提取，一行一个演员、
@@ -225,7 +235,99 @@ function pickStrings(arr) {
   return out;
 }
 
-// ============ DeepL 翻译（v3.7） ============
+// ============ 翻译统一层（v4.6.0） ============
+// 是否启用翻译：'off' 关闭；其余后端启用。旧变量 DEEPL_ENABLED 不再单独存在，统一走这里。
+function translateEnabled() { return TRANSLATE_BACKEND === 'index' || TRANSLATE_BACKEND === 'deepl'; }
+function backendName() {
+  return TRANSLATE_BACKEND === 'index' ? 'B站Index-Translate' :
+         TRANSLATE_BACKEND === 'deepl' ? 'DeepL' : '关闭';
+}
+// 统一入口：按后端分发；失败统一返回 null（调用方保留原文）。
+function translateTexts(texts, cb) {
+  if (TRANSLATE_BACKEND === 'index') return indexTranslate(texts, cb);
+  if (TRANSLATE_BACKEND === 'deepl') return deeplTranslate(texts, cb);
+  return cb(null);
+}
+
+// B站 Index-Translate 免费 API：OpenAI chat/completions，逐行锚定批量翻译。
+// 提示词要求「每行只输出译文、保持 N| 锚点」；解析时按 ^\s*N\| 还原顺序与行号。
+// 行数不符/缺锚点时尽力按锚点回填，实在对不上返回 null（保留原文，不阻断刮削）。
+function indexTranslate(texts, cb) {
+  if (_deeplDisabled || !texts || !texts.length || typeof $httpClient === 'undefined' || typeof $httpClient.post !== 'function') return cb(null);
+  const lines = texts.map(function (t, i) { return (i + 1) + '| ' + String(t); }).join('\n');
+  const prompt = '把下面每一行文本翻译为' + INDEX_TARGET + '。逐行对应输出，保留每行的 "N| " 编号前缀，' +
+                 '每行只输出该行的译文，不要解释、不要合并行、不要改变行数。\n\n' + lines;
+  const body = JSON.stringify({
+    model: INDEX_MODEL,
+    enable_thinking: false,
+    temperature: 0,
+    messages: [{ role: 'user', content: prompt }]
+  });
+  let attempt = 0, settled = false;
+  const finish = function (out) { if (settled) return; settled = true; cb(out); };
+  const retryOrFail = function (status) {
+    if (attempt < 2 && (status === 0 || status === 429 || status >= 500)) {
+      log('index translate retry status=' + status + ' attempt=' + attempt);
+      return later(send, 600 * attempt);
+    }
+    log('index translate failed status=' + status + ' n=' + texts.length);
+    finish(null);
+  };
+  const parseOut = function (raw) {
+    // 取 choices[0].message.content；按行解析 "N| 译文" 锚点
+    let content = '';
+    if (raw && Array.isArray(raw.choices) && raw.choices.length) {
+      const m = raw.choices[0].message || {};
+      content = typeof m.content === 'string' ? m.content : '';
+    }
+    if (!content) return null;
+    const byNo = {};
+    content.split(/\r?\n/).forEach(function (ln) {
+      const mm = ln.match(/^\s*(\d+)\s*\|\s*(.*)$/);
+      if (mm) byNo[parseInt(mm[1], 10)] = mm[2].trim();
+    });
+    const outs = texts.map(function (t, i) {
+      const v = byNo[i + 1];
+      return (v && v !== '') ? v : t; // 缺行/空行保留原文
+    });
+    return outs;
+  };
+  const send = function () {
+    attempt++;
+    let done = false;
+    later(function () { if (!done) { done = true; retryOrFail(0); } }, TRANS_TIMEOUT_MS);
+    try {
+      $httpClient.post({
+        url: INDEX_API,
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Senplayer-AVScrape/4.6'
+        },
+        body: body,
+        timeout: TRANS_TIMEOUT_MS
+      }, function (err, resp, data) {
+        if (done) return;
+        done = true;
+        const status = err ? 0 : (resp && resp.status ? resp.status : 0);
+        if (status === 200) {
+          const obj = parseJSON(typeof data === 'string' ? data : JSON.stringify(data || ''));
+          const outs = parseOut(obj);
+          if (outs) return finish(outs);
+          return retryOrFail(status);
+        }
+        retryOrFail(status);
+      });
+    } catch (e) {
+      if (!done) { done = true; retryOrFail(0); }
+    }
+  };
+  const now = Date.now();
+  const slot = Math.max(now, _lastDeeplAt) + TRANS_MIN_GAP_MS;
+  _lastDeeplAt = slot;
+  later(send, slot - now);
+}
+
+// ============ DeepL 翻译（v3.7，TRANSLATE_BACKEND='deepl' 时兼容保留） ============
 // 单次 POST /v2/translate：texts 一批，返回同长度译文数组；失败返回 null（由调用方保留原文）。
 // 429/529/5xx/超时最多重试 2 次；401/403/456(配额) 本次运行内直接停用翻译。
 function deeplTranslate(texts, cb) {
@@ -247,17 +349,17 @@ function deeplTranslate(texts, cb) {
   const send = function () {
     attempt++;
     let done = false;
-    later(function () { if (!done) { done = true; retryOrFail(0); } }, DEEPL_TIMEOUT_MS);
+    later(function () { if (!done) { done = true; retryOrFail(0); } }, TRANS_TIMEOUT_MS);
     try {
       $httpClient.post({
         url: DEEPL_API,
         headers: {
           'Authorization': 'DeepL-Auth-Key ' + DEEPL_KEY,
           'Content-Type': 'application/json',
-          'User-Agent': 'Senplayer-AVScrape/3.7'
+          'User-Agent': 'Senplayer-AVScrape/4.6'
         },
         body: body,
-        timeout: DEEPL_TIMEOUT_MS
+        timeout: TRANS_TIMEOUT_MS
       }, function (err, resp, data) {
         if (done) return;
         done = true;
@@ -283,7 +385,7 @@ function deeplTranslate(texts, cb) {
     }
   };
   const now = Date.now();
-  const slot = Math.max(now, _lastDeeplAt) + DEEPL_MIN_GAP_MS;
+  const slot = Math.max(now, _lastDeeplAt) + TRANS_MIN_GAP_MS;
   _lastDeeplAt = slot;
   later(send, slot - now);
 }
@@ -319,9 +421,10 @@ function applyTranslated(meta, list, outs) {
   if (!meta._i18n) meta._i18n = {};
   meta._i18n[DEEPL_TARGET] = f;
 }
-// 批量翻译 metas（含缓存命中与本次新刮的），按 DEEPL_BATCH 切块、DEEPL_CONCURRENCY 并发。
+// 批量翻译 metas（含缓存命中与本次新刮的），按批次切块、TRANS_CONCURRENCY 并发。
 function translateMetas(metas, cb) {
-  if (!DEEPL_ENABLED || _deeplDisabled) return cb();
+  if (!translateEnabled() || _deeplDisabled) return cb();
+  const batchSize = TRANSLATE_BACKEND === 'deepl' ? DEEPL_BATCH : INDEX_BATCH;
   const codes = Object.keys(metas).filter(function (c) {
     const m = metas[c];
     return m && !(m._i18n && m._i18n[DEEPL_TARGET]);
@@ -336,7 +439,7 @@ function translateMetas(metas, cb) {
   const chunks = [];
   let cur = [], curN = 0;
   entries.forEach(function (e) {
-    if (cur.length && curN + e.list.length > DEEPL_BATCH) { chunks.push(cur); cur = []; curN = 0; }
+    if (cur.length && curN + e.list.length > batchSize) { chunks.push(cur); cur = []; curN = 0; }
     cur.push(e); curN += e.list.length;
   });
   if (cur.length) chunks.push(cur);
@@ -347,7 +450,7 @@ function translateMetas(metas, cb) {
     const chunk = chunks[next++];
     const texts = [];
     chunk.forEach(function (e) { e.list.forEach(function (x) { texts.push(x.text); }); });
-    deeplTranslate(texts, function (outs) {
+    translateTexts(texts, function (outs) {
       try {
         if (outs) {
           let p = 0;
@@ -357,14 +460,14 @@ function translateMetas(metas, cb) {
             movieSet(e.code, metas[e.code]); // 译文随分片缓存，下次刮削零请求
           });
         } else {
-          log('deepl skip translation for ' + chunk.length + ' movies (keep original)');
+          log('translate skip for ' + chunk.length + ' movies (keep original)');
         }
-      } catch (e) { log('deepl apply error ' + e); }
+      } catch (e) { log('translate apply error ' + e); }
       if (--left <= 0) return done();
       run();
     });
   };
-  const n = Math.min(DEEPL_CONCURRENCY, chunks.length);
+  const n = Math.min(TRANS_CONCURRENCY, chunks.length);
   for (let i = 0; i < n; i++) run();
 }
 
@@ -1114,9 +1217,9 @@ function buildEntity(meta, item, forceCode, forceId) {
     voteAverage = meta.rating <= 5 ? Math.round(meta.rating * 20) / 10 : meta.rating;
     ratings.push({ source: 'metatube', label: (meta.source || 'MetaTube'), value: voteAverage, score: Math.round(voteAverage * 10), votes: meta.ratingCount || 0, scale: 10 });
   }
-  // v3.7：优先用 DeepL 译文（meta._i18n[<target>]），未翻译/失败时回退原文。
-  // v3.7.3：翻译关闭时忽略旧缓存里的译文，始终用日文原文（不显示、也不上传）。
-  const tr = DEEPL_ENABLED ? ((meta._i18n && meta._i18n[DEEPL_TARGET]) || null) : null;
+  // v3.7：优先用译文（meta._i18n[<target>]），未翻译/失败时回退原文。
+  // v3.7.3/v4.6.0：翻译关闭时忽略旧缓存里的译文，始终用日文原文（不显示、也不上传）。
+  const tr = translateEnabled() ? ((meta._i18n && meta._i18n[DEEPL_TARGET]) || null) : null;
   const tv = function (key, idx, fallback) {
     if (!tr) return fallback;
     if (idx == null) return (tr[key] != null && tr[key] !== '') ? tr[key] : fallback;
@@ -2104,7 +2207,7 @@ function handleResponse() {
       Object.keys(metas || {}).forEach(function (k) { cleanMetaActors(metas[k]); });
       attachAliasMaps(metas, function () { emit(); });
     };
-    if (!DEEPL_ENABLED || _deeplDisabled) return afterTranslate();
+    if (!translateEnabled() || _deeplDisabled) return afterTranslate();
     translating = true;
     translateMetas(metas, function () { afterTranslate(); });
   };
@@ -2212,7 +2315,7 @@ function handleStatus() {
     statusRow('搜索源', MT_FALLBACK ? (MT_PROVIDER || '服务端默认（跨源优先级）') : (MT_PROVIDER || '指定源未设置')) +
     statusRow('演员头像', MT_ACTOR_AVATAR ? '开启' : '关闭') +
     statusRow('演员名归一', ALIAS_ENABLED ? '开启（自建别名表，JavDB 显示名）' : '关闭') +
-    statusRow('DeepL 翻译', !DEEPL_ENABLED ? '关闭' : (_deeplDisabled ? '已停用（配额/鉴权失败）' : '开启 → ' + DEEPL_TARGET + '（标题/简介/类别）')) +
+    statusRow('翻译', !translateEnabled() ? '关闭' : (_deeplDisabled ? '已停用（失败）' : '开启 → ' + backendName() + '（标题/片商/系列/导演/演员/类别 → ' + DEEPL_TARGET + '）')) +
     statusRow('影片缓存', nCache + ' 部') +
     statusRow('演员头像缓存', nActor + ' 位演员') +
     statusRow('缓存有效期', '30 天') +
@@ -2260,10 +2363,11 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.5.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.6.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
-    ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
+    ' | translate=' + (TRANSLATE_BACKEND === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
+                        TRANSLATE_BACKEND === 'deepl' ? 'deepl/' + DEEPL_TARGET : 'OFF') +
     ' | alias=' + (ALIAS_ENABLED ? 'ON' : 'OFF') +
     ' | concurrency=' + MT_CONCURRENCY + ' gap=' + MIN_GAP_MS + '~' + (MIN_GAP_MS + GAP_JITTER_MS) + 'ms' +
     ' | cache=sharded-v11 | revision=31 | image=immutable-1y | javbusReferer=ON | jdbAppCover=ON');
