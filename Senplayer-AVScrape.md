@@ -1,19 +1,27 @@
-# Senplayer-AVScrape v4.2.6 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
+# Senplayer-AVScrape v4.2.7 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
 
 > **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v3.8.1 起未改 lplugin 规则，只覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
 
-## v4.2.6：JavBus 预览图优先大图、失效才降级缩略图
+## v4.2.7：JavBus 预览图只探测第一张
 
-v4.2.2 起对 JavBus 源无条件用详情页 `pics/sample/*.jpg` 缩略图（分辨率低）。现改为**优先用高质量大图、失效才降级**：
+v4.2.6 是「逐张探测每张 href 大图」——同一详情页 20 张图要发 20 次探测请求，慢且浪费。现改为**只探测第一张大图**：同一详情页的预览图来自同一批、状态一致，用第一张的结果决定整批：
 
 1. 从详情页解析每个 `<a href="大图"><img src="pics/sample/缩略图"></a>` 配对；
-2. 探测每个 href 大图：
-   - 返回 200+字节、或 302 到非占位 CDN（如 `pics.dmm.com`）→ **保留大图 href**；
-   - 302 到 `now_printing.jpg` 占位图、404、超时 → **降级用配对 sample 缩略图**；
-3. 解析不到配对时退回整页扫 `pics/sample`（v4.2.2 行为）；最多探测 20 张、整体 12 秒超时兜底。
+2. **只探测第一张 href 大图**：
+   - 返回 200+字节、或 302 到非占位 CDN（如 `pics.dmm.com`）→ **整批都用大图 href**；
+   - 302 到 `now_printing.jpg` 占位图、404、超时 → **整批都用配对 sample 缩略图**；
+3. 解析不到配对时退回整页扫 `pics/sample`（v4.2.2 行为）。探测请求从最多 20 次降到 **1 次**。
 
-自动刮削（`fixJavbusPreview`）与手动匹配（JavBus 源分支）都走 `fetchJavbusSamples`，两处同时生效。降级后的 sample 图走 javbus 域名带 Referer 回图，保留的大图走既有 3xx 跟随回图。9 项针对性测试全通过（混合失效/全失效/无配对退回/非 javbus）。
+自动刮削（`fixJavbusPreview`）与手动匹配（JavBus 源分支）都调用同一个 `fetchJavbusSamples`，两处同时生效。降级后的 sample 图走 javbus 域名带 Referer 回图，大图走既有 3xx 跟随回图。9 项针对性测试全通过（探测次数=1、有效/失效/404/CDN/无配对/非 javbus）。
+
+## v4.2.6：JavBus 预览图优先大图、失效才降级缩略图
+
+v4.2.2 起对 JavBus 源无条件用详情页 `pics/sample/*.jpg` 缩略图（分辨率低）。v4.2.6 改为优先用高质量大图、逐张探测失效才降级——v4.2.7 进一步优化为只探测第一张。
+
+1. 从详情页解析每个 `<a href="大图"><img src="pics/sample/缩略图"></a>` 配对；
+2. 探测 href 大图：200+字节或 302 到非占位 CDN 保留大图；302 到 `now_printing.jpg`/404/超时降级 sample；
+3. 解析不到配对时退回整页扫 `pics/sample`（v4.2.2 行为）。
 
 ## v4.2.5：兼容新版 match/batch 的 members 结构（根治"不进源搜索"）
 
