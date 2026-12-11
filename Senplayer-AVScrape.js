@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.2.2 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.2.3 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -63,6 +63,10 @@
 //           导致 KV-151/XV-463 单刮成功、合刮被丢弃）；429/503 也改走兜底而非直接放弃。
 //           ② JavBus 源从详情页 #sample-waterfall 抓可正常显示的 pics/sample 预览图，
 //           覆盖 MetaTube 返回的失效 DMM jp-N.jpg 占位图（如 MSFH-007）。
+//   v4.2.3：番号末尾副本标记截断——文件名带 "(1)" / "（1）" / "_1" / "_2" 时，
+//           刮削只取括号/下划线之前的主体番号（如 KV-151_1 -> KV-151、ABP-984(1) -> ABP-984）。
+//           在 normalizeCode 删除下划线、manualCodeFromQuery 把 _ 换成 - 之前先剥离，
+//           避免被黏成 KV-1511 或误判成多段番号；自动刮削与手动匹配均生效。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -549,8 +553,23 @@ const NOISE_LETTERS = {
   HD: 1, FHD: 1, UHD: 1, WEBDL: 1, BLURAY: 1, MP4: 1, MKV: 1, AVI: 1,
   WMV: 1, CD: 1, PART: 1, FPS: 1, HDR: 1
 };
+// v4.2.3：番号末尾副本标记截断——文件名常见 "xxx(1)" / "xxx（1）" / "xxx_1" / "xxx_2"，
+// 刮削前只取括号/下划线之前的主体番号。必须在 normalizeCode 删除下划线之前处理，
+// 否则 "KV-151_1" 会被黏成 "KV-1511"、"ABP-984(1)" 会因末尾非数字而匹配失败。
+// 反复剥离最多 3 层（覆盖 "X_1(1)" 叠加）；下划线后缀只砍 1~2 位数字，避免误伤三位以上番号主体。
+function stripCopySuffix(raw) {
+  let s = String(raw == null ? '' : raw).trim();
+  for (let i = 0; i < 3; i++) {
+    const t = s.replace(/[\(（\[【][^)）\]】]*[\)）\]】]\s*$/, '')
+               .replace(/_\d{1,2}\s*$/, '')
+               .trim();
+    if (t === s) break;
+    s = t;
+  }
+  return s;
+}
 function normalizeCode(raw) {
-  const s = String(raw || '').trim().toUpperCase().replace(/[\s_]+/g, '');
+  const s = stripCopySuffix(raw).toUpperCase().replace(/[\s_]+/g, '');
   let m = s.match(/^FC2-?(?:PPV-?)?(\d+)$/);
   if (m) return 'FC2-' + parseInt(m[1], 10);
   m = s.match(/^(.*?)(\d+)$/);
@@ -1118,7 +1137,9 @@ function buildEntity(meta, item, forceCode, forceId) {
 // 严格番号识别：单 token、含数字、标准连字符番号(可多段)或短 字母+数字；
 // 普通片名(含空格)与「片名-年份」放行（见文件末尾自测）。
 function manualCodeFromQuery(query) {
-  let s = String(query == null ? '' : query).trim().toUpperCase();
+  // v4.2.3：先截断 "xxx(1)" / "xxx_1" 副本后缀，再做 _ -> - 归一化，
+  // 否则 "KV-151_1" 会变成 "KV-151-1" 被误判为多段番号。
+  let s = stripCopySuffix(query).toUpperCase();
   if (!s) return null;
   let norm = s.replace(/[\s._]+/g, '-').replace(/-+/g, '-').replace(/^-+|-+$/g, '');
   if (!norm || norm.length > 24) return null;
@@ -1974,7 +1995,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.2.2 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.2.3 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
