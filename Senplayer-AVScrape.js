@@ -88,6 +88,16 @@
 //           替换后 entityKey 却成 956455873），SenPlayer 找不到实体 -> 保存失败。
 //           现回退：手动匹配 entityKey 恢复用源伪 id（与 result.id 一致）。双实体的副作用
 //           改由「删除时按番号清理同组实体」处理，不再牺牲 entityKey 一致性。
+//   v4.4.0：修复「手动匹配的视频再次自动刮削被判『已匹配跳过』但媒体库无数据」。
+//           根因（5.zip/6.zip 抓包）：① 身份分裂——自动刮削(match/batch, v3)用「番号 hash」
+//           作 entityKey，手动匹配 v4.3.0 用「源伪 id」，同一番号两套身份，客户端据残留身份
+//           判『已匹配』跳过；② 协议不匹配——manual media 强制 transportVersion=2 且把
+//           components 写成字典，而 v3 请求要的是 components 数组 + {name,index} 引用，
+//           结构被改坏 -> 空壳；③ LOON App「清除脚本数据」抹掉 伪id->番号 映射后不可还原。
+//           修复：按 transportVersion 分流——v3 下手动匹配 entityKey 统一用「番号 hash」
+//           （与自动刮削同一身份），components 用数组/index、图片用原始 $tmdb；v2 下保持
+//           源伪 id + 字典/revision + tmdbToV2（4.zip 已验证）；不再强制改 transportVersion。
+//           同时去掉伪id映射 24h 过期、状态页清缓存不再删身份映射，降低映射丢失概率。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -168,8 +178,10 @@ const OLD_ACTOR_KEY = 'senplayer_metatube_actor_v1';
 // 手动匹配伪 id -> {code, provider, sid, lang, ts}。v3.9.0 起每个源独立伪 id；
 // 旧映射只有 {code, lang, ts}（无 provider），media 阶段自动兼容走单源逻辑。
 const MANUAL_ID_KEY = 'avs_manual_id_v1_';
-const MANUAL_ID_INDEX = 'avs_manual_id_v1_index';         // 手动匹配伪 id 索引（清缓存用）
-const MANUAL_TTL_MS = 24 * 3600 * 1000;                   // 伪 id 映射有效期 24h
+const MANUAL_ID_INDEX = 'avs_manual_id_v1_index';         // 手动匹配伪 id 索引（仅统计用，v4.4.0 起清缓存不再删它）
+// v4.4.0：伪 id->番号 映射是「手动匹配的身份索引」，不是刮削缓存。旧版 24h 过期会让
+// 手动匹配隔天在 media/batch 找不到映射 -> passthrough -> 空壳。改为长期有效（随覆盖更新）。
+const MANUAL_TTL_MS = 3650 * 24 * 3600 * 1000;           // 伪 id 映射有效期 10 年（等同长期）
 const CACHE_TTL_MS = 30 * 24 * 3600 * 1000;
 const WATCHDOG_MS = 108000;
 const NEW_BASE = 'https://javdb.com/javdb-cookie';        // 控制页入口（javdb 永久域名，Safari 可打开）
@@ -1769,54 +1781,80 @@ function handleManualMedia() {
     if (emitted) return;
     emitted = true;
     const data = resp.data;
+    // v4.4.0：协议自适应。后端两个端点/不同客户端版本会返回 v2（components 字典）
+    // 或 v3（components 数组 + index）。旧版无条件强制成 v2，在 v3 请求下会把结构改坏。
+    const isV3 = Number(data.transportVersion) === 3;
     if (!data.entities || typeof data.entities !== 'object' || Array.isArray(data.entities)) data.entities = {};
-    if (!data.components || typeof data.components !== 'object' || Array.isArray(data.components)) data.components = {};
+    if (isV3) {
+      if (!Array.isArray(data.components)) data.components = [];
+    } else {
+      if (!data.components || typeof data.components !== 'object' || Array.isArray(data.components)) data.components = {};
+    }
     if (!Array.isArray(data.results)) data.results = [];
     let replaced = 0;
     ids.forEach(function (id) {
       const rec = hits[id], meta = metas[id];
       if (!meta) return;
-      // v4.3.0（修复 v4.2.9 回归）：手动匹配 entityKey 必须 == result.id == 源伪 id。
-      // SenPlayer 手动匹配流程：search 返回的 providerId（源伪 id=hash(番号|源|源id)）被记住，
-      // media/batch 用该 id 请求，后端原始响应 entityKey 也是 tmdb:movie:<源伪id>:<lang>；
-      // SenPlayer 拿到 result.id 后按 tmdb:movie:<result.id>:<lang> 去 entities 找实体。
-      // v4.2.9 把 entityKey 改成「番号 hash」破坏了这个等式 -> 找不到实体 ->「匹配保存失败」
-      //（4.zip 抓包实证：请求 id=962548440，替换后 entityKey 却成 956455873）。
-      // 故回退到传 forceId=源伪 id（v3.9.0~v4.2.8 的正确行为），保证三者 id 一致。
-      const built = buildEntity(meta, { language: rec.lang || 'zh-CN' }, rec.code, Number(id));
-      const imgs = built.images || {};
-      const images = {
-        poster: tmdbToV2(imgs.poster), backdrop: tmdbToV2(imgs.backdrop),
-        posterDetail: tmdbToV2(imgs.posterDetail), backdropDetail: tmdbToV2(imgs.backdropDetail),
-        logo: null, logoDetail: null,
-        backdrops: (imgs.backdrops || []).map(function (b) {
-          return { detail: tmdbToV2(b.detail), width: 1280, height: 720, aspectRatio: 1.778 };
-        })
-      };
-      const cast = (built.cast || []).map(function (c) {
-        return { id: c.id, name: c.name, character: c.character || '', image: tmdbToV2(c.image), order: c.order || 0 };
-      });
-      const crew = (built.crew || []).map(function (c) {
-        return { id: c.id, name: c.name, job: c.job, department: c.department, image: null };
-      });
-      const revBase = id; // v3.9.0：用源伪 id 作 revision 基准，避免同番号多源引用冲突
-      const castRev = revisionHash(revBase + '|cast');
-      const crewRev = revisionHash(revBase + '|crew');
-      const imgRev = revisionHash(revBase + '|images');
-      data.entities[built.entityKey] = {
-        item: built.item,
-        components: [
+      // v4.4.0：身份基准按协议版本分流（见头部 v4.4.0 说明）。
+      //  - v3（6.zip / 新版）：SenPlayer 用 result.entityKey 字段定位实体，自动刮削(match/batch)
+      //    也是 v3 且用「番号 hash」作身份。手动匹配若继续用源伪 id，就成了同一番号两套身份，
+      //    再次刮削时客户端因残留身份判「已匹配跳过」。故 v3 下统一用「番号 hash」，
+      //    与自动刮削完全一致（不传 forceId，buildEntity 走 hashNum(code) 分支）。
+      //  - v2（4.zip / 旧版）：SenPlayer 用 result.id 拼 entityKey 定位实体，必须三者 id 一致，
+      //    仍传 forceId=源伪 id（v4.3.0 已验证可保存），避免重现 4.zip「匹配保存失败」。
+      const built = isV3
+        ? buildEntity(meta, { language: rec.lang || 'zh-CN' }, rec.code)
+        : buildEntity(meta, { language: rec.lang || 'zh-CN' }, rec.code, Number(id));
+      // v4.4.0：组件结构按协议分流——
+      //  v3：components 是数组，实体内用 {name,index} 引用，图片用原始 {$tmdb}（与自动刮削 emit() 完全一致，
+      //      cap5 已验证 SenPlayer 按此结构保存成功，且 result.id≠entityKey.id 也能落库）；
+      //  v2：components 是 hash->内容 字典，实体内用 {name,revision} 引用，图片用 tmdbToV2 的 identity/sources
+      //      （4.zip 旧客户端结构，v4.3.0 已验证可保存）。
+      let cast, crew, images, compRefs;
+      if (isV3) {
+        cast = built.cast || [];
+        crew = built.crew || [];
+        images = built.images || {};
+        const castIdx = data.components.push(cast) - 1;
+        const crewIdx = data.components.push(crew) - 1;
+        const imagesIdx = data.components.push(images) - 1;
+        compRefs = [
+          { name: 'cast', index: castIdx }, { name: 'crew', index: crewIdx }, { name: 'images', index: imagesIdx }
+        ];
+      } else {
+        const imgs = built.images || {};
+        images = {
+          poster: tmdbToV2(imgs.poster), backdrop: tmdbToV2(imgs.backdrop),
+          posterDetail: tmdbToV2(imgs.posterDetail), backdropDetail: tmdbToV2(imgs.backdropDetail),
+          logo: null, logoDetail: null,
+          backdrops: (imgs.backdrops || []).map(function (b) {
+            return { detail: tmdbToV2(b.detail), width: 1280, height: 720, aspectRatio: 1.778 };
+          })
+        };
+        cast = (built.cast || []).map(function (c) {
+          return { id: c.id, name: c.name, character: c.character || '', image: tmdbToV2(c.image), order: c.order || 0 };
+        });
+        crew = (built.crew || []).map(function (c) {
+          return { id: c.id, name: c.name, job: c.job, department: c.department, image: null };
+        });
+        const revBase = id; // v3.9.0：用源伪 id 作 revision 基准，避免同番号多源引用冲突
+        const castRev = revisionHash(revBase + '|cast');
+        const crewRev = revisionHash(revBase + '|crew');
+        const imgRev = revisionHash(revBase + '|images');
+        data.components[castRev] = cast; data.components[crewRev] = crew; data.components[imgRev] = images;
+        compRefs = [
           { name: 'cast', revision: castRev }, { name: 'crew', revision: crewRev }, { name: 'images', revision: imgRev }
-        ]
-      };
-      data.components[castRev] = cast; data.components[crewRev] = crew; data.components[imgRev] = images;
+        ];
+      }
+      data.entities[built.entityKey] = { item: built.item, components: compRefs };
       let result = null;
       for (let i = 0; i < data.results.length; i++) {
         if (String(data.results[i] && data.results[i].id) === id) { result = data.results[i]; break; }
       }
       if (!result) { result = { id: id }; data.results.push(result); }
-      // v4.3.0：entityKey 已与 result.id 统一为源伪 id，与原始响应一致。
-      // 仅当 result 原带了别的 entityKey（异常数据）时，清掉那个不再被引用的旧空壳实体，避免残留。
+      // v4.4.0：v3 下 entityKey 已统一为「番号 hash」（与自动刮削一致），与原始空壳的源伪 id
+      // 实体不同；这里把旧空壳实体删掉，正是消除「已匹配跳过但无数据」的关键。
+      // v2 下 entityKey 仍是源伪 id，与 result.id 一致，通常无旧键可清。
       const oldEntityKey = result.entityKey;
       if (oldEntityKey && oldEntityKey !== built.entityKey && data.entities[oldEntityKey]) {
         const stillUsed = data.results.some(function (r) { return r !== result && r && r.entityKey === oldEntityKey; });
@@ -1828,8 +1866,9 @@ function handleManualMedia() {
       replaced++;
     });
     if (!replaced) { log('manual media no replacement'); return $done({}); }
-    data.transportVersion = 2;
-    log('manual media replaced=' + replaced + ' entities=' + Object.keys(data.entities).length);
+    // v4.4.0：不再强制改成 v2。v3 请求必须原样回 v3（保持 components 数组/index），
+    // 否则 SenPlayer v3 客户端拿到 v2 结构会把实体判成空壳。后端原始版本是多少就回多少。
+    log('manual media replaced=' + replaced + ' ver=' + data.transportVersion + ' entities=' + Object.keys(data.entities).length);
     $done({ body: JSON.stringify(resp) });
   };
   later(function () { if (!emitted) { try { assemble(); } catch (e) { log('manual media error ' + e); $done({}); } } }, WATCHDOG_MS);
@@ -2113,23 +2152,23 @@ function handleClearCache() {
   storeDelete(OLD_CACHE_KEY);
   storeDelete(OLD_ACTOR_KEY);
   storeDelete(REQ_KEY);
-  // 手动匹配的 伪id->番号 映射一并清掉
-  const manualIdx = storeRead(MANUAL_ID_INDEX) || [];
-  manualIdx.forEach(function (id) { try { $persistentStore.write('', MANUAL_ID_KEY + id); } catch (e) {} });
-  storeDelete(MANUAL_ID_INDEX);
+  // v4.4.0：手动匹配的 伪id->番号 映射是「身份索引」，不是刮削缓存，清缓存不再删除。
+  // 删掉它会让已手动匹配的影片再点开时找不到番号 -> 空壳/再次判已匹配跳过。
+  // 仅清掉 request 阶段临时暂存的 items（一次性数据），保留长期映射。
   storeDelete(MANUAL_ID_INDEX + '_req');
   storeDelete('smt_v11_migrated');
-  log('cache cleared (movie/actor shards + index + stash + manual ids)');
+  log('cache cleared (movie/actor shards + index + stash; manual id mappings kept)');
   return $done({ response: { status: 200,
     headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
     body: '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"></head>' +
       '<body style="font:16px -apple-system;padding:24px"><h2>缓存已清空</h2>' +
       '<p>影片、演员头像与暂存记录均已清除，回到 SenPlayer 重新刮削即可重新获取数据。</p>' +
+      '<p style="color:#888;font-size:13px">手动匹配的身份映射已保留（不再随缓存清除），已手动匹配的影片不会被清空。</p>' +
       '<p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>' } });
 }
 migrateOldCache();
 
-log('v4.3.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.4.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
