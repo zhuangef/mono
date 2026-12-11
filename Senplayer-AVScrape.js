@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.2.1 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.2.2 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -59,6 +59,10 @@
 //   v4.2.1：① 回图手动跟随 3xx 重定向（DMM jp-N.jpg 预览图 302 到 pics.dmm.com，旧版当失败）；
 //           ② 搜索无精确番号时不再保留模糊结果，改为继续下一查询词并最终走 JavDB 兜底
 //           （避免 KV-151 错取 KVDD-151、XV-463 错取 PXVR-463 且不兜底）。
+//   v4.2.2：① JavDB 兜底改串行队列（批处理多番号同时兜底会撞 JavDB 限流而全部失败，
+//           导致 KV-151/XV-463 单刮成功、合刮被丢弃）；429/503 也改走兜底而非直接放弃。
+//           ② JavBus 源从详情页 #sample-waterfall 抓可正常显示的 pics/sample 预览图，
+//           覆盖 MetaTube 返回的失效 DMM jp-N.jpg 占位图（如 MSFH-007）。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -840,8 +844,10 @@ function fetchMetaTube(code, raw, cb) {
     if (MT_PROVIDER) q += '&provider=' + encodeURIComponent(MT_PROVIDER);
     getJSON(q, function (status, obj) {
       if (status !== 200 || !obj) {
-        if (status === 429 || status === 503) { log('metatube search throttled status=' + status + ' ' + code); return cb(null, 'failed'); }
-        log('metatube search failed status=' + status + ' term=' + term + ' ' + code);
+        // v4.2.2：429/503 不再直接放弃整个番号——批处理并发时容易撞后端限流，
+        // 直接 cb(null,'failed') 会让 KV-151/XV-463 这类依赖兜底的番号被丢弃。
+        // 改为继续下一个查询词，最终走 JavDB 兜底。
+        log('metatube search status=' + status + ' term=' + term + ' ' + code + ' -> next term/javdb');
         return doSearch(idx + 1);
       }
       let list = Array.isArray(obj.data) ? obj.data : (obj.data && Array.isArray(obj.data.results) ? obj.data.results : []);
@@ -915,11 +921,28 @@ function fetchMetaTube(code, raw, cb) {
             });
           });
         };
-        // 详情补全后获取演员头像，再交给实体组装
-        fillPreviews(function () {
-          fetchActorAvatars(meta.actors, function (imgs) {
-            meta.actorImages = imgs;
-            cb(meta, 'ok');
+        // v4.2.2：JavBus 源的 DMM jp-N.jpg 预览图多为失效占位图，改从 javbus 详情页抓
+        // #sample-waterfall 里可正常显示的 pics/sample 图覆盖（带 Referer 回图）。
+        const fixJavbusPreview = function (done) {
+          const isJavbus = /^JavBus\//i.test(meta.slug || '') || /javbus\.com/i.test(meta.detailUrl || '');
+          if (!isJavbus) return done();
+          fetchJavbusSamples(meta.detailUrl || ('https://www.javbus.com/' + code), function (samples) {
+            if (samples && samples.length) {
+              log('javbus samples ' + code + ' n=' + samples.length);
+              meta.previews = samples;
+            } else {
+              log('javbus samples empty ' + code + ' -> keep dmm previews');
+            }
+            done();
+          });
+        };
+        // 详情补全后：先修 javbus 预览图 -> 缺图再跨源借 -> 取演员头像 -> 组装实体
+        fixJavbusPreview(function () {
+          fillPreviews(function () {
+            fetchActorAvatars(meta.actors, function (imgs) {
+              meta.actorImages = imgs;
+              cb(meta, 'ok');
+            });
           });
         });
       });
@@ -1216,8 +1239,18 @@ function manualGetMetaFromSource(code, provider, sid, cb) {
     if (!meta.posterThumb && obj.data.thumb_url) meta.posterThumb = dmmPortrait(obj.data.thumb_url);
     meta.posterThumb = dmmPortrait(meta.posterThumb);
     // v4.2.0：javbus 图不再置空，回图层补 Referer 正常显示。
-    movieSet(code + '|' + provider + '|' + sid, meta);
-    use(meta);
+    // v4.2.2：JavBus 源抓详情页 sample 图覆盖失效的 DMM jp 预览图。
+    const finishManual = function () {
+      movieSet(code + '|' + provider + '|' + sid, meta);
+      use(meta);
+    };
+    if (/^JavBus$/i.test(provider)) {
+      return fetchJavbusSamples(meta.detailUrl || ('https://www.javbus.com/' + code), function (samples) {
+        if (samples && samples.length) { log('javbus samples(manual) ' + code + ' n=' + samples.length); meta.previews = samples; }
+        finishManual();
+      });
+    }
+    finishManual();
   });
 }
 
@@ -1387,6 +1420,50 @@ function jdbPageBad(status, text) {
   if (/type=["']password["']/i.test(t) && !/href=["']\/v\/[A-Za-z0-9]+/i.test(t)) return true;
   return false;
 }
+// v4.2.2：JavBus 详情预览图修复。
+// MetaTube 的 javbus provider 抓的是 #sample-waterfall/a 的 href（点开的大图，指向 DMM jp-N.jpg），
+// 而 javbus 详情页真正能显示的缩略图是 <img src> 的 /pics/sample/*.jpg。服务端返回的 20 张 DMM jp
+// 大图常已失效（302 到 now_printing 占位图），故对 JavBus 源改从详情页抓 sample 图覆盖。
+// 传入 callback 抓到的 sample URL 数组（可能为空），失败静默。
+function fetchJavbusSamples(homepage, cb) {
+  if (!homepage || !/javbus\.com/i.test(String(homepage))) return cb([]);
+  const headers = {
+    'User-Agent': JDB_UA,
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'ja,zh;q=0.9,en;q=0.8',
+    'Referer': 'https://www.javbus.com/',
+    'Cookie': 'dv=1; existmag=all; age=verified'
+  };
+  let done = false;
+  const finish = function (arr) { if (!done) { done = true; cb(arr || []); } };
+  later(finish, 6000); // 超时兜底：抓不到就用原 DMM 预览图，绝不卡住主流程
+  try {
+    $httpClient.get({ url: String(homepage), headers: headers, timeout: 5000 }, function (err, resp, data) {
+      if (err || !resp || resp.status !== 200 || !data) return finish([]);
+      const html = String(data);
+      const out = [];
+      const seen = {};
+      // javbus 详情页缩略图：<div id="sample-waterfall"> 内 <a ...><img src=".../pics/sample/xxx.jpg">
+      // 直接抓整页所有 pics/sample 路径（该路径只用于预览图，不会混进封面/头像），
+      // 比按 div 边界截取更稳（sample-waterfall 内有嵌套 div，按 </div> 截会漏图）。
+      const scope = html;
+      const origin = (String(homepage).match(/^(https?:\/\/[^/]+)/i) || ['https://www.javbus.com'])[0];
+      // 抓所有指向 pics/sample 的 URL（绝对或相对路径）
+      const re = /(?:https?:\/\/[^"'\s<>]+)?\/pics\/sample\/[^"'\s<>]+\.(?:jpg|jpeg|webp)/gi;
+      let m;
+      while ((m = re.exec(scope)) !== null) {
+        let u = m[0];
+        if (/^\/\//.test(u)) u = 'https:' + u;
+        else if (/^\//.test(u)) u = origin + u;
+        if (seen[u]) continue;
+        seen[u] = 1;
+        out.push(u);
+      }
+      finish(out);
+    });
+  } catch (e) { finish([]); }
+}
+
 function jdbGetText(url, cb) {
   const gap = MIN_GAP_MS + Math.floor(Math.random() * 200);
   const slot = Math.max(Date.now(), _lastReqAt) + gap;
@@ -1400,7 +1477,28 @@ function jdbGetText(url, cb) {
   }, Math.max(0, slot - Date.now()));
 }
 // JavDB 兜底取数：搜索番号 -> 详情 -> 解析成与 mapMovieInfo 对齐的 meta。cb(meta|null)
+// v4.2.2：JavDB 兜底串行队列。批处理时多个无精确源番号（如 KV-151/XV-463）会同时
+// 触发兜底，并发搜 JavDB 会撞限流挑战页(jdbPageBad)导致全部失败；串行执行并在两次
+// 之间留间隔即可稳定命中。单独刮削无影响。
+const JDB_QUEUE = [];
+let JDB_RUNNING = false;
 function fetchJavDBFallback(code, raw, cb) {
+  JDB_QUEUE.push({ code: code, raw: raw, cb: cb });
+  pumpJavDBQueue();
+}
+function pumpJavDBQueue() {
+  if (JDB_RUNNING) return;
+  const job = JDB_QUEUE.shift();
+  if (!job) return;
+  JDB_RUNNING = true;
+  fetchJavDBFallbackRaw(job.code, job.raw, function (meta) {
+    job.cb(meta);
+    JDB_RUNNING = false;
+    // 两次兜底之间留出间隔，进一步降低 JavDB 限流概率。
+    later(pumpJavDBQueue, 700);
+  });
+}
+function fetchJavDBFallbackRaw(code, raw, cb) {
   const terms = [];
   const addTerm = function (t) { if (t && terms.indexOf(t) < 0) terms.push(t); };
   const fc = code.match(/^FC2-(\d+)$/);
@@ -1876,7 +1974,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.2.1 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.2.2 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
