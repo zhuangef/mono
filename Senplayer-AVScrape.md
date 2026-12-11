@@ -1,7 +1,31 @@
-# Senplayer-AVScrape v4.4.0 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
+# Senplayer-AVScrape v4.5.0 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
 
-> **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v3.8.1 起未改 lplugin 规则，只覆盖 js 即可生效。
+> **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v4.5.0 只改 js 内图片回图逻辑，未改 lplugin 规则，直接覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
+
+## v4.5.0：JavDB 源图片替换为 APP CDN 无水印封面
+
+### 效果
+
+JavDB 源的封面/竖图原本取自网页版 `/covers/`、`/thumbs/`（带水印）。v4.5.0 在回图时（`handleImage`）把 JavDB 图片 URL 改走 **JavDB APP 的 CDN**，取回后解密得到**无水印封面**，其余处理不变。
+
+### 原理（参考 [laosiji-new.js](https://github.com/ZiPenOk/scripts) 的 `__LAOSIJI_JAVDB_APP_COVER__`）
+
+1. **URL 转换** `javdbAppCoverUrl()`：`c0.jdbstatic.com/{covers|thumbs}/<name>/<file>.jpg` → `https://tp.spfcas.com/rhe951l4q/{covers|small_covers}/<name>/<file>.jpg`（`thumbs`→`small_covers`）。
+2. **解密** `decodeJavdbAppCover()`：APP CDN 返回的是**首字节 XOR 加密**数据——首字节是密钥，其余每字节 XOR 密钥才是真实图片；若返回本身已是图片（magic bytes 命中）则直接用。解密后校验 magic bytes（JPEG/PNG/WebP），非图片判失败。
+3. **集成**：`handleImage` 回图时，JavDB 图片先试 APP CDN；成功回无水印字节（带正确 `Content-Type` 和 immutable 缓存头），失败/非 JavDB 源一律降级原 URL 流程，**绝不影响其他源**。
+
+### 实测验证
+
+`YnY86`（SHKD-415 的 JavDB id）：APP CDN 返回 200/136150B，首字节 `0x29`，XOR 解码得 `ffd8ffe0...` 完整 800×536 无水印 JPEG。
+
+### 降级保证
+
+- 非 JavDB 域名（FANZA/JavBus/DMM/MGS 等）URL 不转换，走原流程。
+- APP CDN 请求失败 / 非 200 / 解密后非图片 → 自动降级原 URL 正常回图，不空白、不报错。
+- 无水印封面同样带 `immutable` 缓存头，SenPlayer 会落盘缓存。
+
+---
 
 ## v4.4.0：修复「手动匹配的影片再次自动刮削被判已匹配跳过、但媒体库无数据」
 
