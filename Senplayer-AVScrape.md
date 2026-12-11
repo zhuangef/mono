@@ -1,7 +1,17 @@
-# Senplayer-AVScrape v4.2.7 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
+# Senplayer-AVScrape v4.2.8 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
 
 > **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v3.8.1 起未改 lplugin 规则，只覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
+
+## v4.2.8：JavDB 源只保留女演员
+
+JavDB 详情页演员栏混有女演员和男演员，旧版 `jdbParseDetail` 男女通吃。现改为**只保留女演员**：
+
+- 用性别标记判定：演员链接附近带 `♀` 符号、或红色/粉色字体 class（`has-text-danger`/`text-danger`/`is-danger`/`#ff3860`/`#e91e63`/`color:red`）= 女演员；带 `♂`/`male` = 男演员直接排除。
+- 艺名去掉 `♀♂` 符号后入库，头像映射不受影响。
+- **降级保护**：若页面结构变化导致一个女演员都没识别到，退回原来的全演员逻辑，避免漏数据。自动刮削兜底与手动匹配 JavDB 结果都覆盖。
+
+10 项针对性测试通过（女演员筛选、♂ 排除、降级、集成）。
 
 ## v4.2.7：JavBus 预览图只探测第一张
 
