@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.2.4 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.2.5 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -69,6 +69,9 @@
 //           避免被黏成 KV-1511 或误判成多段番号；自动刮削与手动匹配均生效。
 //   v4.2.4：副本截断补强——先去文件扩展名（ADN-006(1).mp4 的 (1) 否则被扩展名挡在中间剥不到）；
 //           副本括号只认纯数字内容（避免把 [ADN-006] 番号外壳当副本剥掉），并在末尾单独去外壳括号。
+//   v4.2.5：兼容新版 SenPlayer 的 match/batch 请求结构 items[].members[]（type=tv, episode=N）——
+//           番号与 member.id 都挂在 member 上，旧代码只认 item 上的字段导致全部跳过、根本不进源搜索。
+//           现在逐 member 识别番号、member.id 对应 results[].id，老结构仍兼容。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -622,17 +625,28 @@ function extractCodeForItem(item) {
 function codeItemsFromRequest(req) {
   const out = [];
   const items = (req && Array.isArray(req.items)) ? req.items : [];
+  // 把单个「含 id/query/path 的条目」转成 codeItem。新版 SenPlayer 把番号挂在
+  // item.members[] 上（type=tv, episode=N），老版直接挂在 item 上，两种都兼容。
+  const addItem = function (it) {
+    if (!it || !it.id) return;
+    const found = extractCodeForItem(it);
+    if (!found) return;
+    out.push({
+      id: it.id, code: found.code, raw: found.raw,
+      language: it.language || 'zh-CN',
+      type: it.type || 'movie',
+      query: it.query || '', path: it.path || ''
+    });
+  };
   items.forEach(function (item) {
-    if (!item || !item.id) return;
-    const found = extractCodeForItem(item);
-    if (found) {
-      out.push({
-        id: item.id, code: found.code, raw: found.raw,
-        language: item.language || 'zh-CN',
-        type: item.type || 'movie',
-        query: item.query || '', path: item.path || ''
-      });
+    if (!item) return;
+    // v4.2.5：新版 match/batch 用 items[].members[] 嵌套，member.id 对应 results[].id。
+    // 必须逐 member 识别，否则 item.id 不存在 -> 全部跳过 -> 根本不进源搜索。
+    if (Array.isArray(item.members) && item.members.length) {
+      item.members.forEach(addItem);
+      return;
     }
+    addItem(item);
   });
   return out;
 }
@@ -2007,7 +2021,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.2.4 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.2.5 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
