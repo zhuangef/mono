@@ -1,7 +1,35 @@
-# Senplayer-AVScrape v4.5.0 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
+# Senplayer-AVScrape v4.6.0 — MetaTube 源 + JavDB 兜底（B站免费翻译默认开启）
 
-> **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v4.5.0 只改 js 内图片回图逻辑，未改 lplugin 规则，直接覆盖 js 即可生效。
+> **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v4.6.0 只改 js 内翻译逻辑，未改 lplugin 规则，直接覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
+
+## v4.6.0：接入 B站 Index-Translate 免费 API 做翻译
+
+把标题 / 片商 / 系列 / 导演 / 演员 / 类别 从日文翻成简体中文。原来默认关闭的 DeepL（无 key）替换为**B站 Index-Translate 免费公网 API**，现在**默认开启**。
+
+### 为什么换
+- 免费、免 key、免本地 GPU，OpenAI 兼容；旗舰模型 `Index-Translate-35B-A3B`，覆盖 150 语种含日语，AV 垂直领域有专门评测。
+- 服务端请求（LOON `$httpClient.post`），不受浏览器 CORS/WAF 限制，无需本地桥接代理。
+
+### 开关与后端（`TRANSLATE_BACKEND`）
+| 值 | 行为 |
+|---|---|
+| `'index'`（默认） | B站免费 API，日译中 |
+| `'deepl'` | 原有 DeepL（需自己填 `DEEPL_KEY`） |
+| `'off'` | 关闭翻译，保留日文原文，不上传任何文本，忽略旧缓存译文 |
+
+### 实现要点
+- **逐行锚定批量翻译**：一次请求翻多条（每批 `INDEX_BATCH=30` 条），提示词要求每行保留 `N| ` 编号；解析时按锚点还原顺序，乱序归位、缺行保留原文、异常/超时/限流(429/5xx)重试 2 次后仍失败则整批保留原文。
+- **完全复用原有翻译管线**：`collectTranslatable` 收集字段、`applyTranslated` 回填、`meta._i18n` 番号级缓存（同一部只翻一次）、并发 3 + 间隔 120ms 节流、失败降级——都未改动，只替换了底层发送函数。
+- `enable_thinking:false`，无思考链污染，直接出译文。
+
+### 实测验证
+用插件的确切提示词模板真实调用 API：5 行日文（虎山円光/処女宮/発売日…/监督…/人気メーカー…）全部正确译中并按锚点精确还原；测试桩覆盖三态开关、乱序归位、缺行保留、异常降级、请求体（免 key / thinking 关闭）。
+
+### ⚠️ 隐私提示
+B站 API 是**公网第三方服务**，开启后会把公开元数据（番号/片商/演员等）上传翻译。这些是公开信息、非个人隐私；若你不希望上传任何文本，把 `TRANSLATE_BACKEND` 改为 `'off'` 即可，插件将完全保留原文、零上传。
+
+---
 
 ## v4.5.0：JavDB 源图片替换为 APP CDN 无水印封面
 
