@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.2.3 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.2.4 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -67,6 +67,8 @@
 //           刮削只取括号/下划线之前的主体番号（如 KV-151_1 -> KV-151、ABP-984(1) -> ABP-984）。
 //           在 normalizeCode 删除下划线、manualCodeFromQuery 把 _ 换成 - 之前先剥离，
 //           避免被黏成 KV-1511 或误判成多段番号；自动刮削与手动匹配均生效。
+//   v4.2.4：副本截断补强——先去文件扩展名（ADN-006(1).mp4 的 (1) 否则被扩展名挡在中间剥不到）；
+//           副本括号只认纯数字内容（避免把 [ADN-006] 番号外壳当副本剥掉），并在末尾单独去外壳括号。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -553,19 +555,29 @@ const NOISE_LETTERS = {
   HD: 1, FHD: 1, UHD: 1, WEBDL: 1, BLURAY: 1, MP4: 1, MKV: 1, AVI: 1,
   WMV: 1, CD: 1, PART: 1, FPS: 1, HDR: 1
 };
-// v4.2.3：番号末尾副本标记截断——文件名常见 "xxx(1)" / "xxx（1）" / "xxx_1" / "xxx_2"，
-// 刮削前只取括号/下划线之前的主体番号。必须在 normalizeCode 删除下划线之前处理，
+// v4.2.4：番号副本标记截断——文件名常见 "xxx(1)" / "xxx（1）" / "xxx_1" / "xxx_2"，
+// 刮削前只取主体番号。必须在 normalizeCode 删除下划线之前处理，
 // 否则 "KV-151_1" 会被黏成 "KV-1511"、"ABP-984(1)" 会因末尾非数字而匹配失败。
-// 反复剥离最多 3 层（覆盖 "X_1(1)" 叠加）；下划线后缀只砍 1~2 位数字，避免误伤三位以上番号主体。
+// 要点：① 先去文件扩展名，否则 "ADN-006(1).mp4" 的副本标记被扩展名挡在中间剥不到；
+//       ② 副本括号内容必须纯数字（避免把 "[ADN-006]" 这类番号外壳当副本剥掉）；
+//       ③ 下划线后缀只砍 1~2 位数字，避免误伤三位以上番号主体；
+//       ④ 最后单独去掉包裹番号的外壳括号（如 [ADN-006] -> ADN-006）。
 function stripCopySuffix(raw) {
   let s = String(raw == null ? '' : raw).trim();
-  for (let i = 0; i < 3; i++) {
-    const t = s.replace(/[\(（\[【][^)）\]】]*[\)）\]】]\s*$/, '')
-               .replace(/_\d{1,2}\s*$/, '')
-               .trim();
+  // ① 去文件扩展名（.mp4/.mkv/.avi/.m4v/.ts/.webm/.mov/.wmv/.flv/.rmvb ...）
+  s = s.replace(/\.[A-Za-z][A-Za-z0-9]{0,4}\s*$/, '');
+  for (let i = 0; i < 4; i++) {
+    const t = s
+      // ② 纯数字副本括号：(1) （1） [1] 【1】；内容必须纯数字
+      .replace(/[\(（\[【]\s*\d{1,3}\s*[\)）\]】]\s*$/, '')
+      // ③ 下划线数字后缀 _1 _2（1~2 位）
+      .replace(/_\d{1,2}\s*$/, '')
+      .trim();
     if (t === s) break;
     s = t;
   }
+  // ④ 番号整体被方括号/圆括号包裹时去掉外壳（[ADN-006] / (ADN-006)）
+  s = s.replace(/^[\(（\[【]\s*([A-Za-z][A-Za-z0-9\-_]{2,23})\s*[\)）\]】]$/, '$1');
   return s;
 }
 function normalizeCode(raw) {
@@ -1995,7 +2007,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.2.3 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.2.4 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
