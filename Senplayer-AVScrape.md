@@ -1,9 +1,35 @@
-# Senplayer-AVScrape v4.2.9 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
+# Senplayer-AVScrape v4.3.0 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
 
 > **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v3.8.1 起未改 lplugin 规则，只覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
 
-## v4.2.9：统一手动匹配与自动刮削的实体身份（修复删除残留 / 已匹配跳过）
+## v4.3.0：修复手动匹配「匹配保存失败」（v4.2.9 回归）
+
+### 问题现象
+
+手动匹配点选源后，SenPlayer 提示 **「匹配保存失败，请重试」**，媒体库记录未被更新。
+
+### 根因（4.zip 抓包实证）
+
+| 项目 | 值 | 说明 |
+|---|---|---|
+| media/batch 请求 `items[0].id` | `962548440` | search 阶段脚本返回的源伪 id = `hash(DSOD-060\|JavDB\|e8Nwnp)` |
+| 原始响应 `results[0].entityKey` | `tmdb:movie:962548440:zh-CN` | id == 请求 id（SenPlayer 的查找铁律） |
+| v4.2.9 替换后 `entityKey` | `tmdb:movie:956455873:zh-CN` | v4.2.9 改成番号 hash，`956455873 = 900000000+hash(DSOD-060)` |
+
+SenPlayer 手动匹配按 `result.id` 拼出 `tmdb:movie:<result.id>:<lang>` 去 `entities` 里找实体，要求 **entityKey 的 id == result.id == entities key 三者一致**。v4.2.9 为消除"双实体"把 entityKey 改成番号 hash，破坏了这条等式，SenPlayer 找不到对应实体 → 保存被拒。这与 v3.8.1 曾修复过的问题是同一类回归。
+
+### 修复
+
+- 手动匹配 `buildEntity(...)` 恢复传入 `forceId = 源伪 id`（v3.9.0~v4.2.8 的正确行为），entityKey 回到 `tmdb:movie:<源伪id>:<lang>`，与 result.id、原始响应完全一致。
+- revision 仍按源区分（换源可刷新），多源选源逻辑不变。
+- 验证：`manualSourceId('DSOD-060','JavDB','e8Nwnp') = 962548440`，修复后 `entityKey = tmdb:movie:962548440:zh-CN`，与请求 id 一致 ✅。
+
+> 注：v4.2.9 想解决的"双实体导致删除残留"问题，其处理方式（统一为番号 hash）与 SenPlayer 的协议冲突、不可用。手动匹配的实体身份必须与点选的源伪 id 绑定，不能与自动刮削强行统一——两者本就是不同流程、不同后端协议（v3/v2）。
+
+---
+
+## v4.2.9：统一手动匹配与自动刮削的实体身份（已被 v4.3.0 回退）
 
 ### 两条路径的数据结构差异
 
