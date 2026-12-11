@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.2.9 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.3.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -82,6 +82,12 @@
 //   v4.2.9：统一手动匹配与自动刮削的实体身份——手动匹配 entityKey 从「hash(番号|源)」
 //           改回「hash(番号)」，与自动刮削一致，消除同一番号双实体（删除不干净、再次刮削
 //           「已匹配跳过」但媒体库无数据）。result.id 仍用源伪 id 供点选、revision 仍按源区分。
+//   v4.3.0：修复 v4.2.9 引入的「匹配保存失败」回归。SenPlayer 手动匹配按 result.id 拼
+//           tmdb:movie:<id>:<lang> 去 entities 找实体，要求 entityKey 的 id == result.id。
+//           v4.2.9 把 entityKey 改成番号 hash 破坏等式（4.zip 抓包：请求 id=962548440，
+//           替换后 entityKey 却成 956455873），SenPlayer 找不到实体 -> 保存失败。
+//           现回退：手动匹配 entityKey 恢复用源伪 id（与 result.id 一致）。双实体的副作用
+//           改由「删除时按番号清理同组实体」处理，不再牺牲 entityKey 一致性。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -1770,12 +1776,14 @@ function handleManualMedia() {
     ids.forEach(function (id) {
       const rec = hits[id], meta = metas[id];
       if (!meta) return;
-      // v4.2.9：统一 entityKey 基准为「番号 hash」，与自动刮削完全一致。
-      // 此前手动匹配用 hash(番号|provider|源id)，同一番号在 SenPlayer 里会同时存在两套实体身份
-      //（自动刮削 A=hash(番号) / 手动匹配 B=hash(番号|源)），删除时只清其一、再次刮削因残留
-      // 映射被判「已匹配跳过」却无数据。现在无论自动/手动都用同一 id（番号 hash）。
-      // 注意：源伪 id 仍用于 result.id（用户点选、请求定位）与 revision 基准（换源可刷新），仅实体身份统一。
-      const built = buildEntity(meta, { language: rec.lang || 'zh-CN' }, rec.code);
+      // v4.3.0（修复 v4.2.9 回归）：手动匹配 entityKey 必须 == result.id == 源伪 id。
+      // SenPlayer 手动匹配流程：search 返回的 providerId（源伪 id=hash(番号|源|源id)）被记住，
+      // media/batch 用该 id 请求，后端原始响应 entityKey 也是 tmdb:movie:<源伪id>:<lang>；
+      // SenPlayer 拿到 result.id 后按 tmdb:movie:<result.id>:<lang> 去 entities 找实体。
+      // v4.2.9 把 entityKey 改成「番号 hash」破坏了这个等式 -> 找不到实体 ->「匹配保存失败」
+      //（4.zip 抓包实证：请求 id=962548440，替换后 entityKey 却成 956455873）。
+      // 故回退到传 forceId=源伪 id（v3.9.0~v4.2.8 的正确行为），保证三者 id 一致。
+      const built = buildEntity(meta, { language: rec.lang || 'zh-CN' }, rec.code, Number(id));
       const imgs = built.images || {};
       const images = {
         poster: tmdbToV2(imgs.poster), backdrop: tmdbToV2(imgs.backdrop),
@@ -1807,15 +1815,15 @@ function handleManualMedia() {
         if (String(data.results[i] && data.results[i].id) === id) { result = data.results[i]; break; }
       }
       if (!result) { result = { id: id }; data.results.push(result); }
-      // v4.2.9：清掉该伪 id 此前写入的「源 hash」实体（如果存在），避免同一番号残留双实体
-      // 导致 SenPlayer 删除不干净、再次刮削「已匹配跳过」。旧基准 = hash(番号|provider|源id)。
-      const oldEntityKey = result.entityKey || ('tmdb:movie:' + id + ':' + (rec.lang || 'zh-CN'));
-      if (oldEntityKey !== built.entityKey && data.entities[oldEntityKey]) {
+      // v4.3.0：entityKey 已与 result.id 统一为源伪 id，与原始响应一致。
+      // 仅当 result 原带了别的 entityKey（异常数据）时，清掉那个不再被引用的旧空壳实体，避免残留。
+      const oldEntityKey = result.entityKey;
+      if (oldEntityKey && oldEntityKey !== built.entityKey && data.entities[oldEntityKey]) {
         const stillUsed = data.results.some(function (r) { return r !== result && r && r.entityKey === oldEntityKey; });
-        if (!stillUsed) { delete data.entities[oldEntityKey]; log('manual drop old entity ' + oldEntityKey + ' -> ' + built.entityKey); }
+        if (!stillUsed) { delete data.entities[oldEntityKey]; log('manual drop stale entity ' + oldEntityKey); }
       }
       result.entityKey = built.entityKey;
-      if (!result.source) result.source = 'identity_mapping'; // v4.2.9：与自动刮削一致
+      if (!result.source) result.source = 'identity_mapping';
       if (!result.cache) result.cache = { state: 'miss' };
       replaced++;
     });
@@ -2121,7 +2129,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.2.9 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.3.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
