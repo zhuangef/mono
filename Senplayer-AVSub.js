@@ -1,4 +1,4 @@
-// Senplayer-AVSub.js v2.6 — LOON http-response 脚本
+// Senplayer-AVSub.js v2.7 — LOON http-response 脚本
 // 作用：SenPlayer 搜字幕走 api.assrt.net，但 assrt 库里基本没有日本 AV 番号字幕。
 // 本脚本在 LOON MITM 解密后拦截 assrt 的搜索/详情响应：
 //   · 搜索关键词含番号（如 ABP-447）时，并行查迅雷字幕接口与 SubtitleCat
@@ -8,6 +8,14 @@
 //     文件直链指向对应来源的 .srt/.ass 地址，由 SenPlayer 直接下载加载。
 //   · 非番号关键词一律放行，不影响正常电影/剧集的字幕搜索。
 //   · 任何一步失败都放行原始响应，绝不破坏原有功能。
+//
+// v2.7：
+//   · 搜索关键词优先截取空格前第一段再识别番号——播放器常把标题设为
+//     「番号 空格 其他内容」（如 "ADN-006 你好"），截空格前得到 "ADN-006" 去搜；
+//     第一段识别不到时回退完整关键词，兼容 "ADN 006" 番号中间带空格的写法。
+//   · 字幕搜索结果按番号缓存 24 小时（avsub_sc_v1_<番号>）：同番号再次搜索
+//     直接返回缓存记录、跳过两源请求；命中时恢复 id→条目映射与最近列表，
+//     方便反复切换同番号的不同字幕（detail 仍按 id 精确命中）。
 //
 // 实现要点：
 //   · 搜索 + 详情走同一条规则、同一份脚本；$persistentStore 双写
@@ -24,6 +32,8 @@
 const FAKE_ID_BASE = 900000000; // 伪造 id 段，避开 assrt 真实 id（目前约 6 位数）
 const MAP_KEY = 'avsub_map_v1';
 const LAST_KEY = 'avsub_last_v1';
+const SEARCH_CACHE_KEY = 'avsub_sc_v1_';     // 搜索结果缓存前缀（后接番号，分片存储）
+const SEARCH_CACHE_TTL_MS = 24 * 3600 * 1000; // 搜索结果缓存 24 小时
 const THUNDER_API = 'https://api-shoulei-ssl.xunlei.com/oracle/subtitle?name=';
 const SUBTITLECAT_SEARCH = 'https://subtitlecat.com/index.php?search=';
 const SUBTITLECAT_BASE = 'https://subtitlecat.com/';
@@ -37,6 +47,16 @@ function codeOf(s) {
   if (m) return m[1] + '-' + m[2];
   const m2 = t.match(/(?:^|[^A-Z0-9])([A-Z]{2,10})(\d{3,8})(?=$|[^A-Z0-9])/);
   return m2 ? m2[1] + '-' + m2[2] : '';
+}
+
+function queryKeyword(q) {
+  // v2.7：播放器默认标题常为「番号 空格 其他内容」，如 "ADN-006 你好"。
+  // 只取空格（含全角空格）前的第一段作为搜索关键词，避免后半段干扰番号识别。
+  // 若第一段识别不到番号，回退整段（兼容 "ADN 006" 这种番号中间带空格的写法，
+  // 此时 codeOf 会把空格归一化成 '-')。
+  const s = String(q || '').trim();
+  const first = s.split(/[\s\u3000]+/)[0] || s;
+  return codeOf(first) ? first : s;
 }
 
 function codeCompat(cc, code) {
@@ -59,6 +79,30 @@ function loadLast() {
 }
 function saveLast(last) {
   try { return $persistentStore.write(JSON.stringify(last), LAST_KEY); } catch (e) { return false; }
+}
+
+// v2.7 搜索结果缓存：按番号分片存储，24h 有效。
+// 条目结构：{ ts, q, code, subs:[...], items:[...], entries:{id:entry} }
+// entries 是 detail 所需的完整映射（含 url/source），命中时写回 map 保证详情可取。
+function searchCacheKey(code) {
+  return SEARCH_CACHE_KEY + code;
+}
+function loadSearchCache(code) {
+  try {
+    const raw = $persistentStore.read(searchCacheKey(code));
+    if (!raw) return null;
+    const c = JSON.parse(raw);
+    if (!c || !c.ts || !Array.isArray(c.subs) || !c.subs.length) return null;
+    if (Date.now() - c.ts > SEARCH_CACHE_TTL_MS) return null; // 过期
+    return c;
+  } catch (e) { return null; }
+}
+function saveSearchCache(code, q, subs, items, entries) {
+  try {
+    return $persistentStore.write(JSON.stringify({
+      ts: Date.now(), q: q, code: code, subs: subs, items: items, entries: entries
+    }), searchCacheKey(code));
+  } catch (e) { return false; }
 }
 
 function getParam(url, name) {
@@ -257,9 +301,29 @@ function assrtDetailBody(item) {
 
 function handleSearch() {
   const q = getParam($request.url, 'q');
-  const code = codeOf(q);
-  log('search q=' + q + ' code=' + (code || '(none)'));
+  // v2.7：播放器标题可能是「番号 空格 其他内容」，先截空格前第一段再识别番号。
+  const keyword = queryKeyword(q);
+  const code = codeOf(keyword);
+  log('search q=' + q + ' keyword=' + keyword + ' code=' + (code || '(none)'));
   if (!code) { $done({}); return; } // 非番号，放行 assrt 原始响应
+
+  // v2.7：24h 内同番号命中缓存，直接返回记录，跳过两源请求。
+  // 恢复 id→条目映射与最近列表，保证随后 detail 按 id 仍能命中，
+  // 从而支持反复切换同一番号的不同字幕。
+  const cached = loadSearchCache(code);
+  if (cached) {
+    log('search CACHE HIT code=' + code + ' age=' + Math.round((Date.now() - cached.ts) / 1000) + 's subs=' + cached.subs.length);
+    try {
+      const map = loadMap();
+      const entries = cached.entries || {};
+      Object.keys(entries).forEach(function (k) { map[k] = entries[k]; });
+      saveMap(map);
+      saveLast({ code: code, items: cached.items || [] });
+    } catch (e) { log('cache restore error: ' + (e && e.message ? e.message : e)); }
+    $done({ body: assrtSearchBody(q, cached.subs) });
+    return;
+  }
+
   let thunder = [];
   let cat = [];
   let pending = 2;
@@ -273,6 +337,7 @@ function handleSearch() {
       if (!picked.length) { $done({}); return; } // 两源都无准确匹配，放行
       const map = loadMap();
       const items = [];
+      const entries = {}; // v2.7：本次番号对应的完整条目，供缓存命中时恢复 map
       const suffixes = displaySuffixes(picked);
       const subs = picked.map(function (x, i) {
         const id = FAKE_ID_BASE + 1 + i;
@@ -280,6 +345,7 @@ function handleSearch() {
         const suffix = suffixes[i];
         const entry = { id: id, code: code, title: title, suffix: suffix, url: x.url, source: x.source, langDesc: x.langDesc, langlist: x.langlist };
         map[id] = entry;
+        entries[id] = entry;
         items.push({ title: title, suffix: suffix, url: x.url, source: x.source, langDesc: x.langDesc, langlist: x.langlist });
         const sourceLabel = x.source || '迅雷';
         return {
@@ -303,7 +369,8 @@ function handleSearch() {
       });
       const okMap = saveMap(map);
       const okLast = saveLast({ code: code, items: items });
-      log('search saved map=' + okMap + ' last=' + okLast + ' subs=' + subs.length);
+      const okCache = saveSearchCache(code, q, subs, items, entries);
+      log('search saved map=' + okMap + ' last=' + okLast + ' cache=' + okCache + ' subs=' + subs.length);
       $done({ body: assrtSearchBody(q, subs) });
     } catch (e) {
       log('search error: ' + (e && e.message ? e.message : e));
