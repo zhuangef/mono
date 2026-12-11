@@ -1,7 +1,21 @@
-# Senplayer-AVScrape v4.2.1 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
+# Senplayer-AVScrape v4.2.2 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
 
 > **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v3.8.1 起未改 lplugin 规则，只覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
+
+## v4.2.2：批处理兜底串行 + JavBus 真实预览图
+
+**① KV-151/XV-463 合刮被丢弃**。v4.2.1 单刮能兜底 JavDB 成功，但和别的番号一起刮时被丢弃。根因：批处理时多个无精确源番号同时触发 JavDB 兜底，并发搜 JavDB 撞上限流挑战页（`jdbPageBad` 专门检测），两个兜底全部失败；加上 429/503 会直接 `cb(null,'failed')` 放弃整个番号。
+
+**修复**：
+- JavDB 兜底改为**串行队列**（`fetchJavDBFallback` → 队列 → `fetchJavDBFallbackRaw`），两次之间留 700ms 间隔，避免并发限流。单刮无影响。
+- MetaTube 搜索遇 429/503 不再直接放弃，继续下一个查询词并最终走 JavDB 兜底。
+
+**② JavBus 预览图是失效占位图**。实测 MSFH-007 在 javbus 详情页有正常预览图，但刮到的是 DMM 失效图。根因：MetaTube 的 javbus provider 抓的是 `#sample-waterfall/a` 的 `href`（点开的大图，指向 `pics.dmm.co.jp/...jp-N.jpg`），这些图多已失效（302 到 `now_printing.jpg` 占位图）；而 javbus 页能正常显示的是 `<img src>` 的 `pics/sample/*.jpg` 缩略图。
+
+**修复**：JavBus 主源（自动刮削 + 手动匹配）改从详情页 `homepage` 抓 `#sample-waterfall` 里可正常显示的 `pics/sample/*.jpg` 覆盖 DMM 预览图（支持绝对/相对路径、jpg/webp），带 6s 超时兜底，抓不到就用原图不卡流程。这些图仍走回图层带 Referer + immutable 落盘。
+
+桩测试 10 项全通过（sample 解析/相对路径/串行队列/429 走兜底）；`node --check` 通过。
 
 ## v4.2.1：详情预览图 302 修复 + 番号模糊命中不误取
 
