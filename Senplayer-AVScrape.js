@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.2.6 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.2.7 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -75,6 +75,8 @@
 //   v4.2.6：JavBus 预览图改为优先用 #sample-waterfall/a 的 href 大图（高质量），
 //           探测失效（302 到 now_printing / 404 / 超时）才降级用同 <a> 内 pics/sample 缩略图；
 //           自动刮削 + 手动匹配都走 fetchJavbusSamples。解析不到配对则退回整页扫 sample。
+//   v4.2.7：预览图状态判定从「逐张探测」改为「只探测第一张大图」——同一详情页预览图来自同一批、
+//           状态一致，第一张有效则整批用大图、失效则整批降级 sample，省去 19 次多余探测请求。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -1470,9 +1472,10 @@ function jdbPageBad(status, text) {
   if (/type=["']password["']/i.test(t) && !/href=["']\/v\/[A-Za-z0-9]+/i.test(t)) return true;
   return false;
 }
-// v4.2.6：JavBus 详情预览图——优先用 #sample-waterfall/a 的 href（点开的大图，质量高），
-// 探测到该大图失效（302 到 now_printing 占位图 / 404 / 超时）时，才降级用同 <a> 内
-// <img src> 的 pics/sample/*.jpg（javbus 页面可正常显示的缩略图）。自动刮削 + 手动匹配都走这里。
+// v4.2.7：JavBus 详情预览图——优先用 #sample-waterfall/a 的 href（点开的大图，质量高）。
+// 只探测第一张大图：同一详情页的预览图来自同一批、状态一致，第一张失效
+//（302 到 now_printing 占位图 / 404 / 超时）则整批降级用同 <a> 内 <img src> 的
+// pics/sample/*.jpg（javbus 页面可正常显示的缩略图），否则整批用大图。自动刮削 + 手动匹配都走这里。
 // 解析不到配对时退回整页扫 pics/sample（v4.2.2 行为）。callback 返回最终 URL 数组，失败静默。
 function fetchJavbusSamples(homepage, cb) {
   if (!homepage || !/javbus\.com/i.test(String(homepage))) return cb([]);
@@ -1553,15 +1556,12 @@ function fetchJavbusSamples(homepage, cb) {
         }
         return finish(out);
       }
-      // 逐张探测大图，失效则用对应 sample 缩略图；最多 20 张、整体 12s 超时兜底。
+      // v4.2.7：只探测第一张大图。同一详情页的预览图来自同一批、状态一致，
+      // 第一张有效则整批用大图，失效则整批用对应 sample 缩略图。最多 20 张。
       const list = pairs.slice(0, 20);
-      const out = new Array(list.length);
-      let pending = list.length;
-      list.forEach(function (p, i) {
-        probeBig(p.big, function (ok) {
-          out[i] = ok ? p.big : p.sample;
-          if (--pending <= 0) finish(out);
-        });
+      probeBig(list[0].big, function (ok) {
+        const out = list.map(function (p) { return ok ? p.big : p.sample; });
+        finish(out);
       });
     });
   } catch (e) { finish([]); }
@@ -2077,7 +2077,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.2.6 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.2.7 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
