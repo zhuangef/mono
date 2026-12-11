@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.2.7 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.2.8 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -77,6 +77,8 @@
 //           自动刮削 + 手动匹配都走 fetchJavbusSamples。解析不到配对则退回整页扫 sample。
 //   v4.2.7：预览图状态判定从「逐张探测」改为「只探测第一张大图」——同一详情页预览图来自同一批、
 //           状态一致，第一张有效则整批用大图、失效则整批降级 sample，省去 19 次多余探测请求。
+//   v4.2.8：JavDB 源只保留女演员——用 ♀ 符号/红色字体 class 判定女演员，丢弃男演员；
+//           一个女演员都识别不到时降级退回全演员，避免页面结构变化导致漏数据。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -1411,6 +1413,28 @@ function jdbActorImages(html, cover) {
   }
   return images;
 }
+// v4.2.8：JavDB 只保留女演员，丢弃男演员。
+// JavDB 详情页演员栏里，女演员名字前带 ♀ 符号或红色/粉色字体（has-text-danger/text-danger/
+// is-danger/#ff3860/#e91e63/color:red），男演员带 ♂ 或无女性标记。判定依据来自同项目历史插件
+// 对 JavDB 结构的实测。返回干净艺名数组（已去 ♀♂ 符号）；判定不到女演员时返回空数组，由调用方决定是否降级。
+function jdbActressNames(html) {
+  const out = [];
+  const seen = {};
+  const re = /(<a\b[^>]*href=["'][^"']*\/actors\/[A-Za-z0-9_-]+["'][^>]*>)([\s\S]*?)<\/a>([\s\S]{0,140}?)(?=<a\b[^>]*href=["'][^"']*\/actors\/|<\/div>|<\/span>|$)/gi;
+  let m;
+  while ((m = re.exec(String(html || ''))) !== null) {
+    const name = jdbStrip(m[2]).replace(/[♀♂]/g, '').trim();
+    if (!name || seen[name]) continue;
+    const around = m[1] + m[2] + m[3];
+    // 明确男演员（♂ / male / 火星图标）优先排除
+    if (/♂|\bmale\b|fa-mars/i.test(around)) continue;
+    // 女演员：♀ 符号或女性样式（红色/粉色字体）
+    if (!/♀|female|fa-venus|has-text-danger|text-danger|is-danger|#ff3860|#e91e63|color:\s*red/i.test(around)) continue;
+    seen[name] = 1;
+    out.push(name);
+  }
+  return out;
+}
 const JDB_LABELS = ['番號', '番号', '日期', '片商', '製作商', '制作商', '發行商', '发行商', '發行', '演員', '演员', '類別', '类别', '評分', '评分', '導演', '导演', '系列', '時長', '时长'];
 function jdbPanelFields(html) {
   const fields = {};
@@ -1448,11 +1472,19 @@ function jdbParseDetail(html, code, detailUrl) {
   const rc = gv(['評分', '评分']).match(/(\d+)\s*(?:人|票|評價|评价)/);
   const tm = gv(['時長', '时长']).match(/(\d+)/);
   const slug = String(detailUrl).match(/\/v\/([A-Za-z0-9]+)/);
+  // v4.2.8：JavDB 只保留女演员。优先用性别标记（♀/红色字体）筛出女演员；
+  // 若页面结构变化一个都没识别到，降级退回全演员并去符号，避免漏数据。
+  const allActors = gl(['演員', '演员']).map(function (a) { return String(a).replace(/[♀♂]/g, '').trim(); }).filter(Boolean);
+  const actresses = jdbActressNames(html);
+  const actors = actresses.length ? actresses : allActors;
+  if (actresses.length && allActors.length > actresses.length) {
+    log('jdb actresses ' + code + ' ' + actresses.length + '/' + allActors.length + ' (drop ' + (allActors.length - actresses.length) + ' male)');
+  }
   return {
     code: code, title: title || code, summary: '',
     cover: cover, posterThumb: jdbThumb(cover), previews: jdbPreviews(html),
     actorImages: jdbActorImages(html, cover),
-    actors: gl(['演員', '演员']).map(function (a) { return String(a).replace(/[♀♂]/g, '').trim(); }),
+    actors: actors,
     categories: gl(['類別', '类别']),
     studio: gv(['片商', '製作商', '制作商', '發行商', '发行商', '發行']) || '',
     director: gv(['導演', '导演']) || '', series: gv(['系列']) || '',
@@ -2077,7 +2109,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.2.7 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.2.8 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
