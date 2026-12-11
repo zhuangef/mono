@@ -1,7 +1,15 @@
-# Senplayer-AVScrape v4.2.4 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
+# Senplayer-AVScrape v4.2.5 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
 
 > **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v3.8.1 起未改 lplugin 规则，只覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
+
+## v4.2.5：兼容新版 match/batch 的 members 结构（根治"不进源搜索"）
+
+上游 SenPlayer 更新后，match/batch 请求结构从 `items[]`（番号直接挂在 item 上）改为 **`items[].members[]`** 嵌套——番号、`id`、`type=tv`、`episode` 都挂在 member 上，响应 `results[].id` 也是 member.id。
+
+**根因**：旧 `codeItemsFromRequest` 只认 `item.id`/`item.query`/`item.path`，遇到 `members` 结构时 `item.id` 不存在，全部条目被跳过 → `codeItems` 为空 → **脚本直接放行，根本不发起任何源搜索**。（这也解释了为什么之前几版副本截断修复看似"无效"——请求压根没进刮削流程。）
+
+**修复**：`codeItemsFromRequest` 逐 `member` 识别番号（`member.id` 对齐 `results[].id`），老结构继续兼容。用用户实抓的 10 番号批次（全为 `XXX-000(1).mp4`）验证：10 个番号全部正确截断识别、id 对齐、生成 10 个实体。老结构与批处理测试全部回归通过。
 
 ## v4.2.4：副本截断补强（扩展名 / 包裹符）
 
