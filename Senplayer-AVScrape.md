@@ -1,7 +1,32 @@
-# Senplayer-AVScrape v4.2.8 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
+# Senplayer-AVScrape v4.2.9 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
 
 > **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v3.8.1 起未改 lplugin 规则，只覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
+
+## v4.2.9：统一手动匹配与自动刮削的实体身份（修复删除残留 / 已匹配跳过）
+
+### 两条路径的数据结构差异
+
+| 维度 | 自动刮削 (match/batch) | 手动匹配 (search + media/batch) |
+|---|---|---|
+| 后端协议 | v3（components 数组 + index） | v2（components 字典 + revision） |
+| entityKey id | `hash(番号)` | 旧版 `hash(番号\|provider\|源id)` |
+| result.source | `identity_mapping` | 旧版不设置 |
+
+协议版本差异是后端设计（抓包证实后端两个端点分别返回 v3/v2），无需统一；真正的问题是 **entityKey 用了两套 id**。
+
+### 问题现象与根因
+
+自动刮削的影片再手动匹配后，同一番号在 SenPlayer 里存在**两个实体身份**（A=`hash(番号)`、B=`hash(番号|源)`）。删除时只清其一，再次刮削凭残留映射被判「已匹配跳过」但媒体库无数据。历史成功抓包（v3.8.x）证实：当时 `result.id` 用伪 id、`entityKey` 用番号 hash，两者本就不同且 SenPlayer 正常保存——v3.9.0 改 entityKey 为源伪 id 才引入双实体。
+
+### 修复
+
+- 手动匹配写入的 **entityKey 改回 `hash(番号)`**，与自动刮削完全一致 → 同一番号只有一个实体身份，删除干净。
+- `result.id` 仍用源伪 id（点选/请求定位不变），`revision` 仍按源区分（换源可刷新），多源选源照常。
+- 替换时清理该伪 id 原有的「源 hash」旧实体，避免残留双实体。
+- `result.source` 补齐 `identity_mapping`，与自动刮削一致。
+
+9 项针对性测试通过（entityKey 一致、伪 id 保留、旧实体清理、多源独立、自动刮削回归）。
 
 ## v4.2.8：JavDB 源只保留女演员
 
