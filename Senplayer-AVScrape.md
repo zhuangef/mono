@@ -1,37 +1,7 @@
-# Senplayer-AVScrape v4.4.1 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
+# Senplayer-AVScrape v4.4.0 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
 
 > **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v3.8.1 起未改 lplugin 规则，只覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
-
-## v4.4.1：实验性修复「手动匹配过的影片再次自动刮削仍提示跳过已匹配」
-
-### 问题现象（a~e 五包抓包）
-
-对同一批影片：a/b 首次自动刮削两部（SHKD-415、SNIS-609）均成功 → c 对 SHKD-415 手动匹配 → 删除 SenPlayer 缓存 → d/e 再次自动刮削，**手动匹配过的 SHKD-415 仍提示「跳过已匹配」**。
-
-### 抓包证据链
-
-| 包 | 端点/版本 | result.id | entityKey | 关键事实 |
-|---|---|---|---|---|
-| a/b 首次自动刮削 | `match/batch` v3 | 文件 hash | 番号 hash | 两部都进请求，刮削成功 |
-| c 手动匹配 SHKD-415 | `media/batch` **v2** | `953927616`(源伪id) | 源伪id | 匹配成功，但身份=源伪id |
-| d 删缓存后再刮 | `match/batch` v3 | — | — | **请求里 SHKD-415 完全消失，只剩 SNIS-609** |
-| e 同时段 | `media/batch` v3 | `953927616` | 番号 hash(v4.4.0 已改) | 手动匹配影片走的是详情请求 |
-
-**两条结论**：
-1. **客户端请求前跳过**：d 包证明 SenPlayer 在发 `match/batch` 之前就把 SHKD-415 判为「已匹配」并排除，脚本根本收不到该请求——这是被动 HTTP 拦截器无法干预的。
-2. **result 元数据差异**：对比 a（自动，可重刮）与 c/e（手动，被跳过）的 result，实体定位结构已由 v4.4.0 统一，唯一剩下的可干预差异是 `source`（tmdb vs identity_mapping）和 `cache.state`（miss vs stale）。
-
-### 修复（实验）
-
-- 把手动匹配 result 的 `source`/`cache.state` **无条件对齐成自动刮削形态**：`source=tmdb`、`cache.state=miss`，模拟「全新刮削结果」，降低客户端据 `stale` 判「已有缓存/已匹配」而跳过的概率。
-- 这两项只是 result 元数据标记，**不参与 entityKey/components/entity 定位**，对已验证的 v2（4.zip）/ v3（cap5/6）保存结构零影响，可随时回退。
-
-> **⚠️ 根本限制（务必看）**：d 包已证实——如果 SenPlayer 在 `match/batch` 请求发出之前就跳过该影片，脚本无法强迫它重刮。
-> **要让当前这部重新刮削**：请在 SenPlayer 端对该影片执行一次「取消匹配 / 删除元数据」（清缓存不会清媒体库的匹配状态），触发新的 `match/batch` 请求；v4.4.1 会让这次刮削走干净的番号 hash 身份，之后不会再分裂。
-> v4.4.1 的实验改动针对的是「客户端确实发起了请求、但因 stale 标记犹豫」的场景——属于低风险的补充尝试，不保证对所有客户端版本有效。
-
----
 
 ## v4.4.0：修复「手动匹配的影片再次自动刮削被判已匹配跳过、但媒体库无数据」
 
