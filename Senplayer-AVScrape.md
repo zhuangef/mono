@@ -1,7 +1,35 @@
-# Senplayer-AVScrape v4.3.0 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
+# Senplayer-AVScrape v4.4.0 — MetaTube 源 + JavDB 兜底（翻译默认关闭）
 
 > **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v3.8.1 起未改 lplugin 规则，只覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
+
+## v4.4.0：修复「手动匹配的影片再次自动刮削被判已匹配跳过、但媒体库无数据」
+
+### 问题现象
+
+10 部影片自动刮削后，对其中 3 部做了手动匹配；删除 SenPlayer 与 LOON 缓存后再次自动刮削，**这 3 部被判「已匹配跳过」**，媒体库里却没有数据（点开是空壳）。
+
+### 根因（5.zip / 6.zip 抓包实证）
+
+| 证据 | 抓包事实 | 说明 |
+|---|---|---|
+| 5.zip 再次自动刮削 | `match/batch` 请求只剩 7 个番号，缺那 3 个手动匹配的 | 客户端在发请求前就因残留身份把它们判「已匹配跳过」，脚本收不到请求、无法补救 |
+| 6.zip 那 3 个详情 | `media/batch`，`transportVersion=3`，请求 id 是**源伪 id**（`904737694` 等），实体是空壳 | 手动匹配写入的身份是源伪 id，与自动刮削的番号 hash 分裂成两套 |
+| 身份分裂 | 自动刮削 entityKey=`hash(番号)`（如 `IPZ-722`→`tmdb:movie:922612733`）；手动匹配=`hash(番号\|源)` | 同一番号两个身份，删除只清其一，再次刮削凭残留身份误判「已匹配」 |
+| 协议不匹配 | 手动匹配 media/batch 强制 `transportVersion=2`、`components` 写成字典 | v3 请求要的是 components **数组** + `{name,index}`，被改成 v2 结构后 SenPlayer 读成空壳 |
+| 映射丢失 | LOON App「清除脚本数据」抹掉 伪id→番号 映射，且旧版有 24h 过期 | 映射是不可逆 hash，一旦丢失 media/batch 无法还原番号 → passthrough 空壳 |
+
+### 修复
+
+1. **身份统一（v3）**：手动匹配在 `transportVersion=3` 下 entityKey 改回**番号 hash**，与自动刮削同一身份；同一番号只有一个实体，删除干净、不再残留误判。
+2. **协议自适应**：按 `transportVersion` 分流——v3 用 components 数组 + `{name,index}` + 原始 `{$tmdb}` 图片（与自动刮削 emit() 完全一致）；v2 保留源伪 id + 字典 + `{name,revision}` + `tmdbToV2`（4.zip 旧客户端）。**不再强制改 transportVersion**。
+3. **映射长期化**：伪id→番号 映射有效期从 24h 延到 10 年；状态页「清缓存」不再删除身份映射（它是索引不是缓存），只清临时 items。
+4. **验证**：用 6.zip（v3）/4.zip（v2）真实抓包跑桩，两分支共 17 项断言全通过——v3 下 entityKey=番号hash、components 数组/index 指向真实 `$tmdb` 图、旧空壳被清理、transportVersion 保持 3；v2 下 entityKey==result.id、字典/revision、图片 identity/sources，保持 2。
+
+> **⚠️ 重要说明（务必看）**：脚本是被动拦截 http 请求，**无法强迫 SenPlayer 客户端对已被它标记「已匹配」的影片重新发刮削请求**（5.zip 里那 3 个根本没进请求）。v4.4.0 保证的是：今后再手动匹配不会产生身份分裂、不会残留空壳。
+> **要救回当前这 3 部**，请在 SenPlayer 端对它们执行一次「取消匹配 / 删除元数据 / 重新刮削」（清缓存不会清媒体库的匹配状态），触发新的 `match/batch` 请求后即可正常刮出；之后 v4.4.0 不会再让它们分裂。
+
+---
 
 ## v4.3.0：修复手动匹配「匹配保存失败」（v4.2.9 回归）
 
