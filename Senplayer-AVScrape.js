@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.4.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.5.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -98,6 +98,11 @@
 //           （与自动刮削同一身份），components 用数组/index、图片用原始 $tmdb；v2 下保持
 //           源伪 id + 字典/revision + tmdbToV2（4.zip 已验证）；不再强制改 transportVersion。
 //           同时去掉伪id映射 24h 过期、状态页清缓存不再删身份映射，降低映射丢失概率。
+//   v4.5.0：JavDB 源图片替换为「JavDB APP CDN 无水印封面」（参考 laosiji-new.js）。
+//           JavDB 网页版 /covers/ /thumbs/ 图带水印；APP 走独立 CDN，返回「首字节 XOR」加密图片。
+//           handleImage 回图时，JavDB 图片 URL 先转 https://tp.spfcas.com/rhe951l4q/{covers|small_covers}/<name>/<file>.jpg，
+//           取回字节后按首字节 XOR 解密得无水印大图（magic bytes 校验），成功即回图；失败/非 JavDB 源一律降级原流程。
+//           实测 YnY86：CDN 200(136150B)，首字节 0x29，XOR 解码得完整 800x536 无水印 JPEG。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -757,6 +762,65 @@ function imageHeaders(url) {
     'Referer': 'https://www.javbus.com/',
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
   };
+}
+// ---------- JavDB APP CDN 无水印封面（v4.5.0，参考 laosiji-new.js） ----------
+// JavDB 网页版 /covers/ /thumbs/ 图带水印；APP 用独立 CDN，返回「首字节 XOR」加密的图片，
+// 解密后是无水印大图。已实测：https://tp.spfcas.com/rhe951l4q/covers/yn/YnY86.jpg
+// 返回字节首字节 0x29，其余每字节 ^0x29 得 ffd8ffe0...(完整 JPEG)。失败一律降级原 URL。
+const JDB_APP_CDN_HOST = 'tp.spfcas.com';
+const JDB_APP_CDN_PREFIX = '/rhe951l4q';
+// 把 JavDB 图片 URL 转成 APP CDN 无水印封面 URL；不是 JavDB 合法路径返回 ''。
+// 输入域名：c0.jdbstatic.com / tp.spfcas.com（以及任意 *.jdbstatic.com）。
+// 输入路径：/{covers|small_covers|thumbs}/<name>/<file>.jpg（可带 /rhe951l4q 前缀）。
+// 输出：https://tp.spfcas.com/rhe951l4q/{covers|small_covers}/<name>/<file>.jpg
+// 映射：covers->covers，thumbs/small_covers->small_covers（与 laosiji appUrlFrom 一致）。
+function javdbAppCoverUrl(url) {
+  const s = String(url || '');
+  let host = '', path = '';
+  const hm = s.match(/^https?:\/\/([^/]+)(\/[^?#]*)?/i);
+  if (!hm) return '';
+  host = hm[1].toLowerCase();
+  path = hm[2] || '';
+  if (host !== JDB_APP_CDN_HOST && host !== 'c0.jdbstatic.com' && !/\.jdbstatic\.com$/.test(host)) return '';
+  const pm = path.match(/^\/(?:rhe951l4q\/)?(covers|small_covers|thumbs)\/([^/]+)\/([^/]+)\.jpg$/i);
+  if (!pm) return '';
+  const kind = pm[1].toLowerCase() === 'covers' ? 'covers' : 'small_covers';
+  let name, file;
+  try { name = decodeURIComponent(pm[2]).toLowerCase(); file = decodeURIComponent(pm[3]); } catch (e) { return ''; }
+  if (!/^[a-z0-9_-]+$/i.test(name) || !/^[a-z0-9._~-]+$/i.test(file)) return '';
+  return 'https://' + JDB_APP_CDN_HOST + JDB_APP_CDN_PREFIX + '/' + kind + '/' + encodeURIComponent(name) + '/' + encodeURIComponent(file) + '.jpg';
+}
+// 图片 magic：jpeg ffd8ff / png 89504e47 / webp RIFF....WEBP
+function _jdbImgMime(b) {
+  if (!b || b.length < 4) return '';
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
+  if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return 'image/webp';
+  return '';
+}
+// 把 LOON 拿到的字节数据统一成 Uint8Array（兼容 Uint8Array / ArrayBuffer / 类数组字符串）。
+function _jdbBytes(data) {
+  if (!data) return null;
+  if (data instanceof Uint8Array) return data;
+  if (typeof ArrayBuffer !== 'undefined' && data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer && ArrayBuffer.isView && ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  if (typeof data.length === 'number') {
+    const out = new Uint8Array(data.length);
+    for (let i = 0; i < data.length; i++) out[i] = (typeof data[i] === 'number' ? data[i] : (data.charCodeAt ? data.charCodeAt(i) : 0)) & 0xff;
+    return out;
+  }
+  return null;
+}
+// APP CDN 首字节 XOR 解密：若本身已是图片直接返回；否则 key=首字节，其余每字节 ^key。
+// 解密后必须是合法图片，否则返回 null（触发降级）。
+function decodeJavdbAppCover(data) {
+  const bytes = _jdbBytes(data);
+  if (!bytes || bytes.length < 4) return null;
+  if (_jdbImgMime(bytes)) return bytes;
+  const key = bytes[0];
+  const out = new Uint8Array(bytes.length - 1);
+  for (let i = 1; i < bytes.length; i++) out[i - 1] = (bytes[i] ^ key) & 0xff;
+  return _jdbImgMime(out) ? out : null;
 }
 // DMM 的 *pl.jpg 是横版封面，*ps.jpg 才是竖版海报。
 // FANZA 详情接口常把 thumb_url 也给成 pl.jpg（搜索结果里却是 ps.jpg），导致海报位显示横图。
@@ -1916,7 +1980,40 @@ function handleImage() {
     // v4.2.1：手动跟随 3xx 重定向——DMM 预览图(jp-N.jpg)常 302 到 pics.dmm.com 实际 CDN，
     //         旧版非 200 就 302 回原 URL 让 SenPlayer 直连（同样拿不到），详情预览图全挂。
     //         改为在 LOON 端跟到最终字节再回传；跨域名时按新 URL 重算 Referer。
+    // v4.5.0：无水印封面响应头（APP CDN 解码后的字节可能是 jpeg/png/webp）。
+    const imgDone = function (bytes, mime) {
+      const headers = {
+        'Content-Type': mime || 'image/jpeg',
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'Expires': new Date(Date.now() + 31536000 * 1000).toUTCString()
+      };
+      return $done({ response: { status: 200, headers: headers, body: bytes } });
+    };
+    // v4.5.0：JavDB 源图优先走 APP CDN 拿无水印封面（首字节 XOR 加密），
+    // 成功则回解码后的无水印字节；任何失败降级原 URL 正常回图，绝不影响非 JavDB 源。
+    const serveAppCover = function (origUrl, afterFail) {
+      const appUrl = javdbAppCoverUrl(origUrl);
+      if (!appUrl) return afterFail();
+      $httpClient.get({ url: appUrl, 'binary-mode': true, headers: { 'Accept': 'image/jpeg', 'User-Agent': JDB_UA } }, function (e2, r2, d2) {
+        const st2 = r2 && r2.status;
+        if (!e2 && r2 && st2 === 200 && d2 && d2.length) {
+          const dec = decodeJavdbAppCover(d2);
+          if (dec && dec.length) {
+            log('image app-cover ' + code + ' ' + dec.length);
+            return imgDone(dec, _jdbImgMime(dec) || 'image/jpeg');
+          }
+        }
+        log('image app-cover miss ' + code + ' status=' + st2 + ' -> fallback original');
+        return afterFail();
+      });
+    };
     const serve = function (u, redirects) {
+      const hops = redirects || 0;
+      // 仅在本轮第一跳、且来源是 JavDB 图时尝试 APP CDN（避免 3xx/降级里重复尝试）。
+      if (hops === 0) return serveAppCover(u, function () { serveOriginal(u, hops); });
+      return serveOriginal(u, hops);
+    };
+    const serveOriginal = function (u, redirects) {
       const hops = redirects || 0;
       $httpClient.get({ url: u, 'binary-mode': true, headers: imageHeaders(u) }, function (err, resp, data) {
         const st = resp && resp.status;
@@ -1927,19 +2024,14 @@ function handleImage() {
             // 相对 Location 补成绝对地址（LOON JSC 不保证有 URL 构造器）。
             if (/^\/\//.test(loc)) loc = (String(u).match(/^https?:/i) || ['https:'])[0] + loc;
             else if (/^\//.test(loc)) loc = (String(u).match(/^https?:\/\/[^/]+/i) || [''])[0] + loc;
-            if (loc !== u) return serve(loc, hops + 1);
+            if (loc !== u) return serveOriginal(loc, hops + 1);
           }
         }
         if (!err && resp && st === 200 && data && data.length) {
           log('image bytes ' + code + ' ' + data.length);
           // 长期 immutable 缓存头，让 SenPlayer 把图缓存/落盘到本地，
           // 之后浏览不再请求 LOON；只有 SenPlayer 清掉自身图片缓存才重新触发回图。
-          const headers = {
-            'Content-Type': 'image/jpeg',
-            'Cache-Control': 'public, max-age=31536000, immutable',
-            'Expires': new Date(Date.now() + 31536000 * 1000).toUTCString()
-          };
-          return $done({ response: { status: 200, headers: headers, body: data } });
+          return imgDone(data, 'image/jpeg');
         }
         if (fallback && u !== fallback) return serve(fallback, 0);
         log('image fetch failed ' + code + ' status=' + st);
@@ -2168,13 +2260,13 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.4.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.5.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | deepl=' + (DEEPL_ENABLED ? DEEPL_TARGET + '/' + (DEEPL_SOURCE || 'auto') : 'OFF') +
     ' | alias=' + (ALIAS_ENABLED ? 'ON' : 'OFF') +
     ' | concurrency=' + MT_CONCURRENCY + ' gap=' + MIN_GAP_MS + '~' + (MIN_GAP_MS + GAP_JITTER_MS) + 'ms' +
-    ' | cache=sharded-v11 | revision=31 | image=immutable-1y | javbusReferer=ON');
+    ' | cache=sharded-v11 | revision=31 | image=immutable-1y | javbusReferer=ON | jdbAppCover=ON');
 
 // ============ 顶层分发 ============
 const reqUrl = String(($request && $request.url) || '');
