@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.6.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.7.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -25,6 +25,9 @@
 //           取代默认关闭且无 key 的 DeepL 成为默认翻译后端；TRANSLATE_BACKEND 可选 index/deepl/off。
 //           用「N| 逐行锚定」一次翻多条并精确对齐，复用原有译文缓存/并发/失败降级；
 //           关闭时(off)仍忽略旧缓存译文、不上传文本。注意 index 会把公开元数据上传公网第三方。
+//   v4.7.0：翻译字段调整——移除 director/actors（其译文在 buildEntity 从未被读取，属白上传），
+//           新增 summary 简介正文翻译（先压成单行避免破坏 N| 锚点；送翻与显示共用 flattenSummary）。
+//           演员栏/导演栏仍按历史设计保留原名；标题/片商/系列/分类/简介正文走译文。
 //   v3.7.6：标题 = 番号 + 标题 + 分类；SenPlayer 简介弹窗会自拼 [title] 在 overview 前，
 //           故 overview 不放番号+标题，只留 片商：X；系列：X；简介：summary，避免重复。
 //   v3.7.8：summary 含换行时压成单行再拼进 overview（中日文断行直接接上，西文断行补空格，<br> 去掉）。
@@ -390,8 +393,25 @@ function deeplTranslate(texts, cb) {
   later(send, slot - now);
 }
 
-// 从 meta 收集需要翻译的短文本，保留位置以便回填（标题/片商/系列/导演/演员/类别）。
-// 简介 overview 由这些字段在 buildEntity 里组装，故不单独翻译 summary（省 DeepL 字符）。
+// summary 含换行/HTML 时压成单行：中日文断行直接接上、西文断行补空格、<br> 去掉。
+// v4.7.0：抽成共用函数——收集翻译与最终显示都走它，保证「送翻的文本」与「显示的文本」
+//   是同一份压平结果（译文回填后再次调用幂等，不会二次改变）。
+function flattenSummary(s) {
+  return String(s == null ? '' : s).trim()
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/[ \t]*[\r\n\u2028\u2029]+[ \t]*/g, function (m, offset, str) {
+      const prev = str.charAt(offset - 1), next = str.charAt(offset + m.length);
+      if (!prev || !next) return '';
+      return /[\u3000-\u9fff\uff00-\uffef]/.test(prev) || /[\u3000-\u9fff\uff00-\uffef]/.test(next) ? '' : ' ';
+    })
+    .trim();
+}
+// 从 meta 收集需要翻译的短文本，保留位置以便回填。
+// v4.7.0：
+//   · 移除 director / actors —— 这两类译文在 buildEntity 里从未被读取（演员栏/导演栏
+//     按历史设计保留原名），送去翻译只是白上传+耗额度，故不再收集。
+//   · 新增 summary（简介正文）—— 先压成单行，避免内嵌换行破坏 index 的「N| 逐行锚定」
+//     （一条多行文本会被当成多条、导致译文错位/丢失）。
 function collectTranslatable(meta) {
   const out = [];
   const add = function (key, idx, val) {
@@ -401,16 +421,15 @@ function collectTranslatable(meta) {
   add('title', -1, meta.title);
   add('studio', -1, meta.studio);
   add('series', -1, meta.series);
-  add('director', -1, meta.director);
-  (meta.actors || []).forEach(function (a, i) { add('actors', i, a); });
+  add('summary', -1, flattenSummary(meta.summary));
   (meta.categories || []).forEach(function (g, i) { add('categories', i, g); });
   return out;
 }
 // 把译文写回 meta._i18n[DEEPL_TARGET]；未返回的项保留原文。
 function applyTranslated(meta, list, outs) {
   const f = {
-    title: meta.title, studio: meta.studio, series: meta.series, director: meta.director,
-    actors: (meta.actors || []).slice(), categories: (meta.categories || []).slice()
+    title: meta.title, studio: meta.studio, series: meta.series,
+    summary: flattenSummary(meta.summary), categories: (meta.categories || []).slice()
   };
   list.forEach(function (x, i) {
     const t = String(outs[i] == null ? '' : outs[i]).trim() || x.text;
@@ -1245,16 +1264,9 @@ function buildEntity(meta, item, forceCode, forceId) {
   const overviewParts = [];
   if (studio) overviewParts.push('片商：' + studio);
   if (series) overviewParts.push('系列：' + series);
-  // v3.7.8：summary 压成单行（在组装时处理，旧缓存里的换行 summary 重刮即生效，无需清缓存）。
-  const summaryText = String(meta.summary || '').trim()
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/[ \t]*[\r\n\u2028\u2029]+[ \t]*/g, function (m, offset, str) {
-      const prev = str.charAt(offset - 1), next = str.charAt(offset + m.length);
-      if (!prev || !next) return '';
-      // 中日文/全角标点相邻直接接上；西文单词断行补一个空格，避免粘连。
-      return /[\u3000-\u9fff\uff00-\uffef]/.test(prev) || /[\u3000-\u9fff\uff00-\uffef]/.test(next) ? '' : ' ';
-    })
-    .trim();
+  // v4.7.0：简介正文纳入翻译——优先用译文（tv('summary')），未翻译/关闭时回退原文。
+  // 译文/原文都过同一份 flattenSummary（幂等），保证显示与送翻的文本一致、且始终单行。
+  const summaryText = flattenSummary(tv('summary', null, meta.summary));
   if (summaryText) overviewParts.push(summaryText.indexOf('简介：') === 0 ? summaryText : '简介：' + summaryText);
   const now = Date.now();
   // 标题 = 番号 + 标题 + 分类（番号与标题空格分隔；分类 • 分隔）。
@@ -2363,7 +2375,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.6.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.7.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (TRANSLATE_BACKEND === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
