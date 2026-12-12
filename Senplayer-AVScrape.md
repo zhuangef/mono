@@ -1,7 +1,13 @@
-# Senplayer-AVScrape v4.7.0 — MetaTube 源 + JavDB 兜底（B站免费翻译默认开启）
+# Senplayer-AVScrape v4.7.1 — MetaTube 源 + JavDB 兜底（B站免费翻译默认开启）
 
-> **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v4.7.0 只改 js 内翻译逻辑，未改 lplugin 规则，直接覆盖 js 即可生效。
+> **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v4.7.1 只改 js 内演职人员栏逻辑，未改 lplugin 规则，直接覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
+
+## v4.7.1：演职人员栏不再显示导演
+
+演职人员栏（credits）现在只列演员，不再显示导演。实现为开关 `SHOW_DIRECTOR = false`（默认关闭）；如以后想恢复导演显示，把脚本常量改为 `true` 即可，导演名保留原名不翻译。
+
+> 生效说明：该字段在刮削时写入实体，**需要让影片重新刮削一次**（或清掉对应缓存）才会更新已缓存的旧数据；新刮削的影片直接生效。
 
 ## v4.7.0：翻译字段调整（简介正文纳入翻译，移除导演/演员）
 
