@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.7.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.7.1 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -28,6 +28,7 @@
 //   v4.7.0：翻译字段调整——移除 director/actors（其译文在 buildEntity 从未被读取，属白上传），
 //           新增 summary 简介正文翻译（先压成单行避免破坏 N| 锚点；送翻与显示共用 flattenSummary）。
 //           演员栏/导演栏仍按历史设计保留原名；标题/片商/系列/分类/简介正文走译文。
+//   v4.7.1：演职人员栏默认不再显示导演（SHOW_DIRECTOR=false），只列演员；改 true 可恢复。
 //   v3.7.6：标题 = 番号 + 标题 + 分类；SenPlayer 简介弹窗会自拼 [title] 在 overview 前，
 //           故 overview 不放番号+标题，只留 片商：X；系列：X；简介：summary，避免重复。
 //   v3.7.8：summary 含换行时压成单行再拼进 overview（中日文断行直接接上，西文断行补空格，<br> 去掉）。
@@ -156,6 +157,7 @@ const DEEPL_BATCH = 50;               // DeepL 单请求文本条数上限
 const TRANS_CONCURRENCY = 3;          // 同时发出的翻译请求数（避免被风控/限流）
 const TRANS_MIN_GAP_MS = 120;         // 相邻翻译请求最小间隔
 const TRANS_TIMEOUT_MS = 30000;       // 单次翻译超时（大模型 30s 更稳）
+const SHOW_DIRECTOR = false;          // v4.7.1：演职人员栏是否显示导演；默认关闭，只显示演员
 // ---- 演员名归一（v3.7.14，自建别名表） ----
 // 同一演员的不同名字（曾用名/日文原名等）统一显示为自建表中的规范名（JavDB 显示名，中文名）。
 // 别名表 actor-aliases.txt 与插件同仓库（JavDB 有码+无码演员列表批量提取，一行一个演员、
@@ -1334,8 +1336,9 @@ function buildEntity(meta, item, forceCode, forceId) {
       : null;
     cast.push({ id: String(900000000 + hashNum(displayName, 90000000)), name: displayName, character: '', image: img, order: cast.length });
   });
-  // 演职人员栏导演名保留原名（与演员栏一致，不翻译）。
-  const crew = meta.director
+  // v4.7.1：演职人员栏默认不显示导演（SHOW_DIRECTOR=false），只列演员。
+  // 如需恢复导演，把 SHOW_DIRECTOR 改为 true 即可（导演名保留原名，不翻译）。
+  const crew = (SHOW_DIRECTOR && meta.director)
     ? [{ id: String(900000000 + hashNum(meta.director, 90000000)), name: meta.director, job: 'Director', department: 'Directing', image: null }]
     : [];
   // SenPlayer 只认原生 $tmdb 图片编码：封面伪路径由 handleImage 本地回图。
@@ -2375,14 +2378,14 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.7.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.7.1 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (TRANSLATE_BACKEND === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
                         TRANSLATE_BACKEND === 'deepl' ? 'deepl/' + DEEPL_TARGET : 'OFF') +
     ' | alias=' + (ALIAS_ENABLED ? 'ON' : 'OFF') +
     ' | concurrency=' + MT_CONCURRENCY + ' gap=' + MIN_GAP_MS + '~' + (MIN_GAP_MS + GAP_JITTER_MS) + 'ms' +
-    ' | cache=sharded-v11 | revision=31 | image=immutable-1y | javbusReferer=ON | jdbAppCover=ON');
+    ' | cache=sharded-v11 | revision=31 | image=immutable-1y | javbusReferer=ON | jdbAppCover=ON | director=' + (SHOW_DIRECTOR ? 'ON' : 'OFF'));
 
 // ============ 顶层分发 ============
 const reqUrl = String(($request && $request.url) || '');
