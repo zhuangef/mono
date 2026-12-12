@@ -1,5 +1,5 @@
 #!name=Senplayer-AVSub（AV番号字幕）
-#!desc=SenPlayer 搜字幕时，番号关键词改走迅雷 + SubtitleCat 双源（伪装成 assrt 响应）；非番号关键词放行，不影响正常影片。v2.7：自动截取空格前番号搜索(如"ADN-006 你好"只搜ADN-006)，搜索结果按番号缓存24小时，同番号再次搜索直接返回记录、方便反复切换不同字幕。
+#!desc=SenPlayer 搜字幕时，番号关键词改走 NGi 字幕仓库 + 迅雷 + SubtitleCat 三源（伪装成 assrt 响应）；NGI 结果排最前，来源以简 NGI/简 迅雷/简 SubtitleCat 标签区分；非番号关键词放行，不影响正常影片。v2.8：自动截取空格前番号搜索(如"ADN-006 你好"只搜ADN-006)，搜索结果按番号缓存24小时，同番号再次搜索直接返回记录、方便反复切换不同字幕。
 #!author=Muse
 #!icon=https://raw.githubusercontent.com/Loon0x00/loon/main/icon.png
 #!homepage=https://nsloon.app
