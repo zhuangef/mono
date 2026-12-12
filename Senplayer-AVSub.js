@@ -1,9 +1,10 @@
-// Senplayer-AVSub.js v2.7 — LOON http-response 脚本
+// Senplayer-AVSub.js v2.8 — LOON http-response 脚本
 // 作用：SenPlayer 搜字幕走 api.assrt.net，但 assrt 库里基本没有日本 AV 番号字幕。
 // 本脚本在 LOON MITM 解密后拦截 assrt 的搜索/详情响应：
-//   · 搜索关键词含番号（如 ABP-447）时，并行查迅雷字幕接口与 SubtitleCat
-//     中文字幕，把结果伪装成 assrt 的搜索 JSON 返回给 SenPlayer；
-//     迅雷结果在前，SubtitleCat 结果在后；
+//   · 搜索关键词含番号（如 ABP-447）时，并行查 NGi 字幕仓库、迅雷字幕接口
+//     与 SubtitleCat 中文字幕，把结果伪装成 assrt 的搜索 JSON 返回给 SenPlayer；
+//     NGi 结果在前，迅雷次之，SubtitleCat 结果在后；
+//     来源以「简 NGI / 简 迅雷 / 简 SubtitleCat」语言标签区分显示；
 //   · SenPlayer 随后请求 /v1/sub/detail?id=<伪造 id> 时，返回伪造详情，
 //     文件直链指向对应来源的 .srt/.ass 地址，由 SenPlayer 直接下载加载。
 //   · 非番号关键词一律放行，不影响正常电影/剧集的字幕搜索。
@@ -27,6 +28,12 @@
 //           的记录，看 detail 分支是否执行、mapKeys 与 hit；抓包详情应出现
 //           replace_response，随后有对 subtitle.v.geilijiasu.com 的下载请求。
 //
+// v2.8：
+//   · 新增 NGi 字幕仓库来源（github.com/li-peifeng/NGi-Subtitles），排在最前。
+//     读取根目录 tree.json 索引（{首字符:{番号前缀:[文件名,…]}}），按番号匹配，
+//     直链 = https://raw.githubusercontent.com/li-peifeng/NGi-Subtitles/main/Subtitles/{首字符}/{前缀}/{文件名}。
+//     仓库字幕全为简体中文；索引按番号缓存 1 小时（avsub_ngi_idx_v1_<番号>）。
+//
 // 依赖：LOON 已安装并信任 CA、MITM hostname 含 api.assrt.net。
 
 const FAKE_ID_BASE = 900000000; // 伪造 id 段，避开 assrt 真实 id（目前约 6 位数）
@@ -37,6 +44,11 @@ const SEARCH_CACHE_TTL_MS = 24 * 3600 * 1000; // 搜索结果缓存 24 小时
 const THUNDER_API = 'https://api-shoulei-ssl.xunlei.com/oracle/subtitle?name=';
 const SUBTITLECAT_SEARCH = 'https://subtitlecat.com/index.php?search=';
 const SUBTITLECAT_BASE = 'https://subtitlecat.com/';
+const NGI_INDEX_URL = 'https://raw.githubusercontent.com/li-peifeng/NGi-Subtitles/main/tree.json';
+const NGI_SUB_BASE = 'https://raw.githubusercontent.com/li-peifeng/NGi-Subtitles/main/Subtitles/';
+const NGI_IDX_CACHE_KEY = 'avsub_ngi_idx_v1_'; // 索引缓存前缀（后接番号）
+const NGI_IDX_TTL_MS = 60 * 60 * 1000;        // 索引缓存 1 小时
+const NGI_CACHE_KEY = 'avsub_ngi_v1_';        // 匹配结果缓存前缀（后接番号）
 
 function log(msg) { try { console.log('[AVSub] ' + msg); } catch (e) {} }
 
@@ -201,6 +213,105 @@ function subtitleCatPickDownload(html, detailUrl) {
   return null;
 }
 
+// ---------- NGi 字幕仓库来源（v2.8）----------
+// 索引结构：{ "A": { "ABP": ["ABP-447.srt", "ABP-447.ass", …] }, … }
+// 字幕直链：Subtitles/{首字符}/{番号前缀}/{文件名}
+
+function ngiIdxCacheKey(code) { return NGI_IDX_CACHE_KEY + code; }
+function ngiResCacheKey(code) { return NGI_CACHE_KEY + code; }
+
+function loadNgiIndex(code, done) {
+  // 索引按番号缓存 1 小时：tree.json 约 125 KB，避免每次搜索都拉全量。
+  try {
+    const raw = $persistentStore.read(ngiIdxCacheKey(code));
+    if (raw) {
+      const c = JSON.parse(raw);
+      if (c && c.ts && c.index && Date.now() - c.ts < NGI_IDX_TTL_MS) {
+        done(c.index);
+        return;
+      }
+    }
+  } catch (e) {}
+  $httpClient.get(NGI_INDEX_URL, function (err, resp, data) {
+    try {
+      if (err) throw err;
+      const idx = JSON.parse(data);
+      if (!idx || typeof idx !== 'object') throw new Error('bad index');
+      try { $persistentStore.write(JSON.stringify({ ts: Date.now(), index: idx }), ngiIdxCacheKey(code)); } catch (e2) {}
+      done(idx);
+    } catch (e) {
+      log('ngi index error: ' + (e && e.message ? e.message : e));
+      done(null);
+    }
+  });
+}
+
+// 从 tree.json 索引里按番号取出候选文件名，再拼成直链条目。
+// 前缀与分集标记均大写、后缀小写；仓库规则见 README。
+function ngiEntriesFromIndex(code, idx) {
+  const up = String(code || '').toUpperCase();
+  const results = [];
+  if (!idx || typeof idx !== 'object') return results;
+  // 索引按首字符分组；番号前缀可能带连字符拆分（如 FC2-PPV-5003320 → FC2），
+  // 故遍历首字符匹配上的分组，用 codeCompat 校验每个前缀。
+  const candidates = [];
+  const first = up.charAt(0);
+  const groups = idx[first] || {};
+  // 直接命中整个番号前缀（去数字）
+  const num = up.split('-').pop();
+  const prefixFull = up.slice(0, up.length - num.length).replace(/-+$/, '');
+  // 生成可能的前缀：完整前缀、以及逐段缩短（FC2-PPV → FC2）
+  const segs = prefixFull.split('-').filter(Boolean);
+  for (let k = segs.length; k >= 1; k--) {
+    candidates.push(segs.slice(0, k).join('-'));
+  }
+  // 番号首字符分组下所有前缀也纳入（兼容 FC2 之类带多段前缀）
+  Object.keys(groups).forEach(function (p) { candidates.push(p); });
+
+  const seen = {};
+  candidates.forEach(function (prefix) {
+    if (!prefix) return;
+    const names = groups[prefix];
+    if (!Array.isArray(names)) return;
+    // 校验：文件名的番号部分须与 code 兼容
+    names.forEach(function (fname) {
+      const f = String(fname || '');
+      const m = f.match(/^([A-Z0-9]+(?:-[A-Z0-9]+)*?)-(\d{2,8})(?:-CD\d+)?\.(srt|ass|ssa)$/i);
+      if (!m) return;
+      const fcode = m[1].toUpperCase() + '-' + m[2];
+      if (!codeCompat(fcode, code)) return;
+      // 分集：code 含 CDn 时只取对应分集，否则优先单文件；此处统一收下，
+      // 由文件名区分后缀机制保证不同分集显示不同条目。
+      const url = NGI_SUB_BASE + first + '/' + prefix + '/' + f;
+      if (seen[url]) return;
+      seen[url] = true;
+      results.push({ name: f, url: url, source: 'NGI', langDesc: '简', langlist: { langchs: true } });
+    });
+  });
+  return results;
+}
+
+function fetchNGI(code, done) {
+  // 先查匹配结果缓存（24h）
+  try {
+    const raw = $persistentStore.read(ngiResCacheKey(code));
+    if (raw) {
+      const c = JSON.parse(raw);
+      if (c && c.ts && Array.isArray(c.list) && Date.now() - c.ts < SEARCH_CACHE_TTL_MS) {
+        log('ngi result cache hit code=' + code + ' n=' + c.list.length);
+        done(c.list.slice());
+        return;
+      }
+    }
+  } catch (e) {}
+  loadNgiIndex(code, function (idx) {
+    const list = ngiEntriesFromIndex(code, idx);
+    log('search ngi code=' + code + ' matched=' + list.length);
+    try { $persistentStore.write(JSON.stringify({ ts: Date.now(), list: list }), ngiResCacheKey(code)); } catch (e) {}
+    done(list);
+  });
+}
+
 function fetchThunder(code, done) {
   $httpClient.get(THUNDER_API + encodeURIComponent(code), function (err, resp, data) {
     try {
@@ -277,7 +388,10 @@ function assrtDetailBody(item) {
   const suffix = item.suffix || '';
   const fileName = (item.code + '.' + stem + suffix + '.' + ext).replace(/[\/\\]/g, '_');
   const display = (item.title || '') + suffix;
-  const isCat = item.source === 'SubtitleCat';
+  // v2.8：详情来源标识覆盖 NGi / 迅雷 / SubtitleCat 三源。
+  const src = item.source || '迅雷';
+  const producerName = src === 'NGI' ? 'NGI 字幕仓库' : (src === 'SubtitleCat' ? 'SubtitleCat' : '迅雷字幕');
+  const producerId = src === 'NGI' ? 'NGI' : (src === 'SubtitleCat' ? 'SubtitleCat' : 'Thunder');
   const sub = {
     id: item.id,
     subtype: ext === 'ass' ? 'Ass(ass)' : 'Subrip(srt)',
@@ -293,7 +407,7 @@ function assrtDetailBody(item) {
     size: 0,
     down_count: 0,
     view_count: 0,
-    producer: { verifier: '', uploader: '', source: isCat ? 'SubtitleCat' : '迅雷字幕', producer: isCat ? 'SubtitleCat' : 'Thunder' },
+    producer: { verifier: '', uploader: '', source: producerName, producer: producerId },
     filelist: [{ url: item.url, f: fileName, s: '' }]
   };
   return JSON.stringify({ sub: { action: 'detail', result: 'succeed', subs: [sub] }, status: 0 });
@@ -307,7 +421,7 @@ function handleSearch() {
   log('search q=' + q + ' keyword=' + keyword + ' code=' + (code || '(none)'));
   if (!code) { $done({}); return; } // 非番号，放行 assrt 原始响应
 
-  // v2.7：24h 内同番号命中缓存，直接返回记录，跳过两源请求。
+  // v2.7：24h 内同番号命中缓存，直接返回记录，跳过三源请求。
   // 恢复 id→条目映射与最近列表，保证随后 detail 按 id 仍能命中，
   // 从而支持反复切换同一番号的不同字幕。
   const cached = loadSearchCache(code);
@@ -324,17 +438,19 @@ function handleSearch() {
     return;
   }
 
+  let ngi = [];
   let thunder = [];
   let cat = [];
-  let pending = 2;
+  let pending = 3;
   let finished = false;
   function oneDone() {
     if (--pending > 0 || finished) return;
     finished = true;
     try {
-      const picked = thunder.slice(0, 8).concat(cat.slice(0, 4));
-      log('search picked thunder=' + thunder.length + ' subtitlecat=' + cat.length + ' total=' + picked.length);
-      if (!picked.length) { $done({}); return; } // 两源都无准确匹配，放行
+      // v2.8：NGI 排最前，其次迅雷，最后 SubtitleCat。
+      const picked = ngi.slice(0, 8).concat(thunder.slice(0, 8)).concat(cat.slice(0, 4));
+      log('search picked ngi=' + ngi.length + ' thunder=' + thunder.length + ' subtitlecat=' + cat.length + ' total=' + picked.length);
+      if (!picked.length) { $done({}); return; } // 三源都无准确匹配，放行
       const map = loadMap();
       const items = [];
       const entries = {}; // v2.7：本次番号对应的完整条目，供缓存命中时恢复 map
@@ -377,6 +493,7 @@ function handleSearch() {
       $done({}); // 失败放行
     }
   }
+  fetchNGI(code, function (list) { ngi = list || []; oneDone(); });
   fetchThunder(code, function (list) { thunder = list || []; oneDone(); });
   fetchSubtitleCat(code, function (list) { cat = list || []; oneDone(); });
 }
