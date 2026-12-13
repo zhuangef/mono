@@ -44,24 +44,24 @@ const MT_CONCURRENCY = 5;
 //   默认 150~300ms（原 400~700ms）；若后端偶发 429/503，调大这两个值。
 const MIN_GAP_MS = 150;
 const GAP_JITTER_MS = 150;
-// ---- 翻译（v3.7 DeepL / v4.6.0 新增 B站 Index-Translate 免费 API） ----
+// ---- 翻译（DeepL / 新增 B站 Index-Translate 免费 API） ----
 // TRANSLATE_BACKEND：'index'=B站免费API(默认) / 'deepl'=DeepL / 'off'=关闭。
 //   'off' 时不向任何第三方上传文本；未翻译过的条目保留原文。
 // - 把 MetaTube 返回的日文 标题 / 片商·系列 / 类别标签 / 简介正文 翻成简体中文（演员/导演名保留原名）。
-// - v4.8.0：译文直接固化到 meta 主字段，缓存只保留译文（不再原文+译文双份）；同一部片只翻一次，
+// - 译文直接固化到 meta 主字段，缓存只保留译文（不再原文+译文双份）；同一部片只翻一次，
 //   失败保留原文不阻断。旧缓存带 _i18n 者下次刮削自动迁移为只留译文。
 // B站 Index-Translate（https://github.com/bilibili/Index-Translate）：
 //   免费公网、免 key、OpenAI 兼容；35B-A3B 旗舰，覆盖 150 语种含日语。
 //   端点 chat/completions；用「N| 逐行锚定」提示词一次翻多条并精确对齐。
 //   注意：这是公网第三方服务，开启后会把公开元数据(番号/片商/演员等)上传。
 const TRANSLATE_BACKEND = 'index';    // 'index' | 'deepl' | 'off'（代码默认/兜底后端）
-// v4.8.4：翻译开关可在 LOON 插件设置页用原生 [Argument] switch 控制（translate，默认 true=开启）。
-//   为避免「二态开关」与「三态常量」冲突，统一走 activeTranslateBackend()：
+// 翻译开关可在 LOON 插件设置页用原生 [Argument] switch 控制（translate，默认 true=开启）。
+//   为避免「二态开关」与「三态常量」冲突，统一走 activeTranslateBackend：
 //   - 插件开关关(false) → 强制 off（零上传、保留原文）
 //   - 插件开关开(true)  → 用代码常量 TRANSLATE_BACKEND 选后端（默认 index）
 //   - 未传该参数（未重导 lplugin / 老环境）→ 回退代码常量（保持默认开启现状）
 //   这样普通用户不用改 JS，在插件界面即可一键开关翻译；脚本常量仍是高级兜底与后端选择。
-// v4.8.5：健壮读取插件 [Argument] 传参。LOON 不同版本/不同参数个数下 $argument 形态不一：
+// 健壮读取插件 [Argument] 传参。LOON 不同版本/不同参数个数下 $argument 形态不一：
 //   可能是具名对象 {$argument.translate, $argument.artworkCache}，也可能是按规则 argument 顺序的数组
 //   [translate, artworkCache]，单参数时还可能是标量。统一按「名字优先、数组顺序兜底」取值，
 //   确保同时传两个参数时 translate/artworkCache 都不串位、不失效。
@@ -100,7 +100,7 @@ function activeTranslateBackend() {
   return TRANSLATE_BACKEND;                        // 开关开/未传参 → 用代码常量
 }
 
-// ============ 预览剧照落盘开关（v4.8.5） ============
+// ============ 预览剧照落盘开关 ============
 // 只控制详情页「预览剧照」伪路径 -pN- 是否让 SenPlayer 落盘缓存：
 //   开(true，默认) → 回图带 immutable 落盘头（保持现状）；
 //   关(false)      → 回图发 no-store，SenPlayer 不落盘、每次浏览重新走 LOON 回图，省本地空间。
@@ -133,8 +133,8 @@ const DEEPL_BATCH = 50;               // DeepL 单请求文本条数上限
 const TRANS_CONCURRENCY = 3;          // 同时发出的翻译请求数（避免被风控/限流）
 const TRANS_MIN_GAP_MS = 120;         // 相邻翻译请求最小间隔
 const TRANS_TIMEOUT_MS = 30000;       // 单次翻译超时（大模型 30s 更稳）
-const SHOW_DIRECTOR = false;          // v4.7.1：演职人员栏是否显示导演；默认关闭，只显示演员
-// ---- 演员名归一（v3.7.14，自建别名表） ----
+const SHOW_DIRECTOR = false;          // 演职人员栏是否显示导演；默认关闭，只显示演员
+// ---- 演员名归一（自建别名表） ----
 // 同一演员的不同名字（曾用名/日文原名等）统一显示为自建表中的规范名（JavDB 显示名，中文名）。
 // 别名表 actor-aliases.txt 与插件同仓库（JavDB 有码+无码演员列表批量提取，一行一个演员、
 // 第一个为规范名、后面别名 = 分隔）；只要出现未缓存演员就拉一次表（单次执行只拉一次，
@@ -150,7 +150,7 @@ const ALIAS_TTL_MS = 30 * 24 * 3600 * 1000;      // 正结果缓存 30 天
 const ALIAS_NEG_TTL_MS = 7 * 24 * 3600 * 1000;   // 负结果（查不到/歧义）缓存 7 天
 const ALIAS_FAIL_RETRY_MS = 3600 * 1000;         // 拉取失败后 1 小时内不重试
 const ALIAS_TIMEOUT_MS = 30000;                  // 单次拉表超时
-// ---- 演员名清洗（v3.7.16）----
+// ---- 演员名清洗----
 // 元数据源的 actors 字段常混入非姓名内容，直接当演员名会导致头像/别名匹配失败、显示脏串：
 //   FANZA：括号别名「河北彩花（河北彩伽）」，甚至把整段促销广告 JS/文案混进演员数组；
 //   MGS  ：名字+年龄+身份拼成一串「白鳥麻央 22歳 大学生」，多人则用空格隔开。
@@ -171,11 +171,11 @@ const ALIAS_INDEX_KEY = 'alias_index';                    // 归一缓存索引:
 const ALIAS_STATE_KEY = 'alias_state_v1';                 // 别名表拉取状态 {okAt, failAt}
 const OLD_CACHE_KEY = 'senplayer_metatube_cache_v10';     // 旧大对象缓存（一次性迁移后删除）
 const OLD_ACTOR_KEY = 'senplayer_metatube_actor_v1';
-// 手动匹配伪 id -> {code, provider, sid, lang, ts}。v3.9.0 起每个源独立伪 id；
+// 手动匹配伪 id -> {code, provider, sid, lang, ts}。每个源独立伪 id；
 // 旧映射只有 {code, lang, ts}（无 provider），media 阶段自动兼容走单源逻辑。
 const MANUAL_ID_KEY = 'avs_manual_id_v1_';
-const MANUAL_ID_INDEX = 'avs_manual_id_v1_index';         // 手动匹配伪 id 索引（仅统计用，v4.4.0 起清缓存不再删它）
-// v4.4.0：伪 id->番号 映射是「手动匹配的身份索引」，不是刮削缓存。旧版 24h 过期会让
+const MANUAL_ID_INDEX = 'avs_manual_id_v1_index';         // 手动匹配伪 id 索引（仅统计用，清缓存不再删它）
+// 伪 id->番号 映射是「手动匹配的身份索引」，不是刮削缓存。旧版 24h 过期会让
 // 手动匹配隔天在 media/batch 找不到映射 -> passthrough -> 空壳。改为长期有效（随覆盖更新）。
 const MANUAL_TTL_MS = 3650 * 24 * 3600 * 1000;           // 伪 id 映射有效期 10 年（等同长期）
 const CACHE_TTL_MS = 30 * 24 * 3600 * 1000;
@@ -216,8 +216,8 @@ function pickStrings(arr) {
   return out;
 }
 
-// ============ 翻译统一层（v4.6.0 / v4.8.4 支持插件开关） ============
-// 是否启用翻译：受 activeTranslateBackend() 决定（插件开关 + 代码常量）。
+// ============ 翻译统一层（支持插件开关） ============
+// 是否启用翻译：受 activeTranslateBackend 决定（插件开关 + 代码常量）。
 function translateEnabled() { const b = activeTranslateBackend(); return b === 'index' || b === 'deepl'; }
 function backendName() {
   const b = activeTranslateBackend();
@@ -310,7 +310,7 @@ function indexTranslate(texts, cb) {
   later(send, slot - now);
 }
 
-// ============ DeepL 翻译（v3.7，TRANSLATE_BACKEND='deepl' 时兼容保留） ============
+// ============ DeepL 翻译（TRANSLATE_BACKEND='deepl' 时兼容保留） ============
 // 单次 POST /v2/translate：texts 一批，返回同长度译文数组；失败返回 null（由调用方保留原文）。
 // 429/529/5xx/超时最多重试 2 次；401/403/456(配额) 本次运行内直接停用翻译。
 function deeplTranslate(texts, cb) {
@@ -374,7 +374,7 @@ function deeplTranslate(texts, cb) {
 }
 
 // summary 含换行/HTML 时压成单行：中日文断行直接接上、西文断行补空格、<br> 去掉。
-// v4.7.0：抽成共用函数——收集翻译与最终显示都走它，保证「送翻的文本」与「显示的文本」
+// 抽成共用函数——收集翻译与最终显示都走它，保证「送翻的文本」与「显示的文本」
 //   是同一份压平结果（译文回填后再次调用幂等，不会二次改变）。
 function flattenSummary(s) {
   return String(s == null ? '' : s).trim()
@@ -387,7 +387,6 @@ function flattenSummary(s) {
     .trim();
 }
 // 从 meta 收集需要翻译的短文本，保留位置以便回填。
-// v4.7.0：
 //   · 移除 director / actors —— 这两类译文在 buildEntity 里从未被读取（演员栏/导演栏
 //     按历史设计保留原名），送去翻译只是白上传+耗额度，故不再收集。
 //   · 新增 summary（简介正文）—— 先压成单行，避免内嵌换行破坏 index 的「N| 逐行锚定」
@@ -405,7 +404,7 @@ function collectTranslatable(meta) {
   (meta.categories || []).forEach(function (g, i) { add('categories', i, g); });
   return out;
 }
-// v4.8.0：译文直接固化到 meta 主字段（缓存只保留译文，不再另存原文+译文两份）。
+// 译文直接固化到 meta 主字段（缓存只保留译文，不再另存原文+译文两份）。
 //   - 写回后删除 _i18n，并标记 _translated=1，避免缓存命中时被重复翻译。
 //   - 未返回/为空的项保留原值（原文），不丢数据。
 //   - 演员/导演名从不翻译，主字段本就是原名，不受影响。
@@ -422,7 +421,7 @@ function applyTranslated(meta, list, outs) {
     }
   });
   if (meta._i18n) delete meta._i18n;
-  if (meta._transFail) delete meta._transFail; // v4.8.2：翻译成功后清除失败标记
+  if (meta._transFail) delete meta._transFail; // 翻译成功后清除失败标记
   meta._translated = 1;
 }
 // 批量翻译 metas（含缓存命中与本次新刮的），按批次切块、TRANS_CONCURRENCY 并发。
@@ -431,7 +430,7 @@ function translateMetas(metas, cb) {
   const batchSize = activeTranslateBackend() === 'deepl' ? DEEPL_BATCH : INDEX_BATCH;
   const codes = Object.keys(metas).filter(function (c) {
     const m = metas[c];
-    // v4.8.0：只跳过已固化译文的条目（_translated）。旧缓存虽带 _i18n 但主字段仍是
+    // 只跳过已固化译文的条目（_translated）。旧缓存虽带 _i18n 但主字段仍是
     //   原文，需重新翻译一次把译文固化到主字段并删除 _i18n（顺带补上 summary 译文）。
     return m && !m._translated;
   });
@@ -467,7 +466,7 @@ function translateMetas(metas, cb) {
           });
         } else {
           log('translate skip for ' + chunk.length + ' movies (keep original)');
-          // v4.8.2：翻译失败条目打 _transFail 标记并写回缓存，供状态页统计「待重译」与一键重译。
+          // 翻译失败条目打 _transFail 标记并写回缓存，供状态页统计「待重译」与一键重译。
           chunk.forEach(function (e) {
             const m = metas[e.code];
             if (m) { m._transFail = 1; movieSet(e.code, m); }
@@ -551,7 +550,7 @@ function actorSet(name, url) {
   const idx = storeRead(ACTOR_INDEX_KEY) || [];
   if (idx.indexOf(name) < 0) { idx.push(name); storeWrite(ACTOR_INDEX_KEY, idx); }
 }
-// ============ 演员名归一（v3.7.14，自建别名表 actor-aliases.txt） ============
+// ============ 演员名归一（自建别名表 actor-aliases.txt） ============
 // 表格式：一行一个演员，第一个为规范名（JavDB 显示名），后面为别名（=分隔），# 开头为注释。
 // 同名对应多个规范名（歧义）保持原名不归一；表里没有的演员保持原名。
 function aliasGet(name) {
@@ -705,7 +704,7 @@ const NOISE_LETTERS = {
   HD: 1, FHD: 1, UHD: 1, WEBDL: 1, BLURAY: 1, MP4: 1, MKV: 1, AVI: 1,
   WMV: 1, CD: 1, PART: 1, FPS: 1, HDR: 1
 };
-// v4.2.4：番号副本标记截断——文件名常见 "xxx(1)" / "xxx（1）" / "xxx_1" / "xxx_2"，
+// 番号副本标记截断——文件名常见 "xxx(1)" / "xxx（1）" / "xxx_1" / "xxx_2"，
 // 刮削前只取主体番号。必须在 normalizeCode 删除下划线之前处理，
 // 否则 "KV-151_1" 会被黏成 "KV-1511"、"ABP-984(1)" 会因末尾非数字而匹配失败。
 // 要点：① 先去文件扩展名，否则 "ADN-006(1).mp4" 的副本标记被扩展名挡在中间剥不到；
@@ -787,7 +786,7 @@ function codeItemsFromRequest(req) {
   };
   items.forEach(function (item) {
     if (!item) return;
-    // v4.2.5：新版 match/batch 用 items[].members[] 嵌套，member.id 对应 results[].id。
+    // 新版 match/batch 用 items[].members[] 嵌套，member.id 对应 results[].id。
     // 必须逐 member 识别，否则 item.id 不存在 -> 全部跳过 -> 根本不进源搜索。
     if (Array.isArray(item.members) && item.members.length) {
       item.members.forEach(addItem);
@@ -862,10 +861,10 @@ function getActorJSON(path, cb) {
   doRequest(path, cb, 3000);
 }
 
-// ---------- 图片防盗链/竖版海报修正（v4.2.0） ----------
+// ---------- 图片防盗链/竖版海报修正 ----------
 // javbus.com 图片有防盗链：请求不带 Referer 时 /pics/cover/*、/pics/sample/* 均 403；
 // 带同源 Referer(https://www.javbus.com/) + 浏览器 UA 即可正常 200（与主流抓取器代理方案一致）。
-// v4.2.0 起不再置空丢弃，改为在回图(handleImage)时按域名补 Referer 取回字节。
+// 不再置空丢弃，改为在回图(handleImage)时按域名补 Referer 取回字节。
 function isJavbusImage(url) {
   return !!url && /javbus\.com/i.test(String(url));
 }
@@ -877,7 +876,7 @@ function imageHeaders(url) {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
   };
 }
-// ---------- JavDB APP CDN 无水印封面（v4.5.0，参考 laosiji-new.js） ----------
+// ---------- JavDB APP CDN 无水印封面（参考 laosiji-new.js） ----------
 // JavDB 网页版 /covers/ /thumbs/ 图带水印；APP 用独立 CDN，返回「首字节 XOR」加密的图片，
 // 解密后是无水印大图。已实测：https://tp.spfcas.com/rhe951l4q/covers/yn/YnY86.jpg
 // 返回字节首字节 0x29，其余每字节 ^0x29 得 ffd8ffe0...(完整 JPEG)。失败一律降级原 URL。
@@ -944,7 +943,7 @@ function dmmPortrait(url) {
   return s;
 }
 
-// ---------- 演员名清洗（v3.7.16） ----------
+// ---------- 演员名清洗 ----------
 // 把单个原始 actors 串拆成干净艺名数组：去 ♀、去括号备注、丢弃广告 JS/URL 垃圾。
 // 关键：MGS 单人格式是「名字 [备注] N歳/N代 身份」，年龄之后全是描述、一律截断丢弃
 //（AV女優/大学生/OL 等身份词无穷举，靠年龄锚点最稳）；多人串不带年龄时按空格逐个拆。
@@ -1016,14 +1015,14 @@ function mapMovieInfo(m, code) {
     releaseDate: String(m.release_date || '').slice(0, 10),
     rating: score,                       // MetaTube score 是 5 分制，buildEntity 里换算为 10 分制
     ratingCount: 0,
-    actors: cleanActors(m.actors),           // v3.7.16：从源头清洗脏演员名
+    actors: cleanActors(m.actors),           // 从源头清洗脏演员名
     categories: pick(m.genres),
     studio: String(m.maker || '').trim(),
     series: String(m.series || '').trim(),
     director: String(m.director || '').trim(),
     cover: cover,
     posterThumb: thumb,                  // 竖图优先（DMM ps 图）
-    previews: pick(m.preview_images),  // v4.2.0：javbus 预览图带 Referer 回图，不再过滤
+    previews: pick(m.preview_images),  // javbus 预览图带 Referer 回图，不再过滤
     actorImages: {},                     // 由 fetchActorAvatars 补全（/v1/actors/search）
     slug: String(m.provider || '') + '/' + String(m.id || ''),
     detailUrl: String(m.homepage || ''),
@@ -1082,7 +1081,7 @@ function fetchMetaTube(code, raw, cb) {
   const addTerm = function (t) { if (t && terms.indexOf(t) < 0) terms.push(t); };
   addTerm(raw); addTerm(code);
   const doSearch = function (idx) {
-    // v4.0.0：MetaTube 全部源都无结果时，改搜 JavDB 兜底（匿名网页抓取，请求量极小）。
+    // MetaTube 全部源都无结果时，改搜 JavDB 兜底（匿名网页抓取，请求量极小）。
     if (idx >= terms.length) {
       log('metatube all sources empty ' + code + ' -> javdb fallback');
       return fetchJavDBFallback(code, (terms[0] || code), function (meta) {
@@ -1095,7 +1094,7 @@ function fetchMetaTube(code, raw, cb) {
     if (MT_PROVIDER) q += '&provider=' + encodeURIComponent(MT_PROVIDER);
     getJSON(q, function (status, obj) {
       if (status !== 200 || !obj) {
-        // v4.2.2：429/503 不再直接放弃整个番号——批处理并发时容易撞后端限流，
+        // 429/503 不再直接放弃整个番号——批处理并发时容易撞后端限流，
         // 直接 cb(null,'failed') 会让 KV-151/XV-463 这类依赖兜底的番号被丢弃。
         // 改为继续下一个查询词，最终走 JavDB 兜底。
         log('metatube search status=' + status + ' term=' + term + ' ' + code + ' -> next term/javdb');
@@ -1106,10 +1105,10 @@ function fetchMetaTube(code, raw, cb) {
         log('metatube search empty ' + code + ' term=' + term);
         return doSearch(idx + 1);
       }
-      // v3.7.1：fallback=true 会把数据库中「模糊命中」的其他番号也带回来
+      // fallback=true 会把数据库中「模糊命中」的其他番号也带回来
       //（实测查 BBI-174 会混入 ENDX-56x / NPS-4xx）。只保留番号精确匹配的项：
       // 既避免取错主源，也避免补预览图时从无关影片借图。
-      // v4.2.1：没有精确项时不再保留模糊列表——否则查 KV-151 会错取 KVDD-151、
+      // 没有精确项时不再保留模糊列表——否则查 KV-151 会错取 KVDD-151、
       // 查 XV-463 错取 PXVR-463，且不触发 JavDB 兜底。改为继续下一个查询词，
       // 所有词都无精确项时走 JavDB 兜底（见 doSearch 的 idx>=terms.length 分支）。
       const exact = list.filter(function (x) { return x && normalizeCode(x.number) === code; });
@@ -1131,9 +1130,9 @@ function fetchMetaTube(code, raw, cb) {
         if (!meta.title || !meta.code) return cb(null, 'failed');
         if (!meta.cover && first.cover_url) meta.cover = first.cover_url;
         if (!meta.posterThumb && first.thumb_url) meta.posterThumb = first.thumb_url;
-        // v3.7.1：FANZA 详情把 thumb_url 给成横版 pl.jpg，转成竖版 ps.jpg 才有海报缩略图。
+        // FANZA 详情把 thumb_url 给成横版 pl.jpg，转成竖版 ps.jpg 才有海报缩略图。
         meta.posterThumb = dmmPortrait(meta.posterThumb);
-        // v4.2.0：javbus.com 图不再置空——回图层已自动补 Referer，原图可正常显示。
+        // javbus.com 图不再置空——回图层已自动补 Referer，原图可正常显示。
         // 主源缺预览图时，从搜索结果的其他候选源借（如 ABP-984：FANZA 无预览图，MGS/JAV321 有 13 张）。
         // 只借图片，不动主源的标题/简介/演员；最多查 2 个候选，失败静默跳过，不拖慢主流程。
         const fillPreviews = function (done) {
@@ -1157,7 +1156,7 @@ function fetchMetaTube(code, raw, cb) {
               if (cs === 200 && co && co.data) {
                 const cm = co.data;
                 if ((!meta.previews || !meta.previews.length) && cm.preview_images && cm.preview_images.length) {
-                  const usable = pickStrings(cm.preview_images);  // v4.2.0：javbus 图可带 Referer 回图，不再排除
+                  const usable = pickStrings(cm.preview_images);  // javbus 图可带 Referer 回图，不再排除
                   if (usable.length) {
                     meta.previews = usable;
                     log('preview filled from ' + c.provider + '/' + c.id + ' n=' + meta.previews.length + ' | ' + code);
@@ -1172,7 +1171,7 @@ function fetchMetaTube(code, raw, cb) {
             });
           });
         };
-        // v4.2.6：JavBus 预览图优先用 #sample-waterfall/a 的 href 大图，探测失效
+        // JavBus 预览图优先用 #sample-waterfall/a 的 href 大图，探测失效
         // （302 到 now_printing）才降级用 pics/sample 缩略图（自动刮削+手动匹配同走此逻辑）。
         const fixJavbusPreview = function (done) {
           const isJavbus = /^JavBus\//i.test(meta.slug || '') || /javbus\.com/i.test(meta.detailUrl || '');
@@ -1211,10 +1210,10 @@ function hashNum(str, mod) {
 }
 function buildEntity(meta, item, forceCode, forceId) {
   const language = item.language || 'zh-CN';
-  // v3.8.1：id 可由调用方指定。手动匹配时传「用户查询番号」，保证 search 结果的
+  // id 可由调用方指定。手动匹配时传「用户查询番号」，保证 search 结果的
   // providerId 与 media/batch 的 entityKey/entities key 用同一个番号算，SenPlayer 才能
   // 按 id 在 entities 里找到实体（否则后端模糊返回别的番号会算出不同 id -> 保存失败）。
-  // v3.9.0：多源时直接传 forceId（每个源独立伪 id），不再由番号 hash 推导。
+  // 多源时直接传 forceId（每个源独立伪 id），不再由番号 hash 推导。
   const fakeId = (typeof forceId === 'number' && isFinite(forceId))
     ? forceId
     : 900000000 + hashNum(forceCode || meta.code || '', 90000000);
@@ -1228,7 +1227,7 @@ function buildEntity(meta, item, forceCode, forceId) {
     voteAverage = meta.rating <= 5 ? Math.round(meta.rating * 20) / 10 : meta.rating;
     ratings.push({ source: 'metatube', label: (meta.source || 'MetaTube'), value: voteAverage, score: Math.round(voteAverage * 10), votes: meta.ratingCount || 0, scale: 10 });
   }
-  // v4.8.0：译文已在 translateMetas 固化到 meta 主字段，缓存只保留译文，不再读 _i18n。
+  // 译文已在 translateMetas 固化到 meta 主字段，缓存只保留译文，不再读 _i18n。
   //   - 翻译开启且已翻译：主字段就是译文；翻译失败/open 关闭时主字段是原文或已固化译文。
   //   - 兼容存量旧缓存：若仍带 _i18n 且未固化，则优先取其中的译文（下次刮削会自动迁移）。
   const tr = (!meta._translated && translateEnabled() && meta._i18n && meta._i18n[DEEPL_TARGET]) || null;
@@ -1254,11 +1253,11 @@ function buildEntity(meta, item, forceCode, forceId) {
     if (!rest || /^[\s；;：:]/.test(rest)) bareTitle = rest.replace(/^[\s；;：:-]+/, '');
   }
   const codeTitle = meta.code ? (bareTitle ? meta.code + ' ' + bareTitle : meta.code) : bareTitle;
-  // v3.7.6：SenPlayer 简介弹窗会把 title 以 [title] 形式拼在 overview 前（实测确认，与 originalTitle 无关），
+  // SenPlayer 简介弹窗会把 title 以 [title] 形式拼在 overview 前（实测确认，与 originalTitle 无关），
   // 故 overview 不再放番号+标题，否则番号标题会在弹窗里出现两遍。
-  // v4.8.1：按需求去掉片商/系列——overview 只保留简介正文（简介：summary），不再写 片商：X；系列：X。
+  // 按需求去掉片商/系列——overview 只保留简介正文（简介：summary），不再写 片商：X；系列：X。
   const overviewParts = [];
-  // v4.7.0：简介正文纳入翻译——优先用译文（tv('summary')），未翻译/关闭时回退原文。
+  // 简介正文纳入翻译——优先用译文（tv('summary')），未翻译/关闭时回退原文。
   // 译文/原文都过同一份 flattenSummary（幂等），保证显示与送翻的文本一致、且始终单行。
   const summaryText = flattenSummary(tv('summary', null, meta.summary));
   if (summaryText) overviewParts.push(summaryText.indexOf('简介：') === 0 ? summaryText : '简介：' + summaryText);
@@ -1267,7 +1266,7 @@ function buildEntity(meta, item, forceCode, forceId) {
   let displayTitle = codeTitle;
   if (genreStr) displayTitle += ' ' + genreStr;
   let displayOverview = overviewParts.join('；'); // 全缺失时为空，弹窗只剩 SenPlayer 自拼的 [title]，不回填标题免重复
-  // v3.7.9：标题/overview 里出现本片演员原名时替换为规范名（只替换本片演员，长名优先防部分重叠）。
+  // 标题/overview 里出现本片演员原名时替换为规范名（只替换本片演员，长名优先防部分重叠）。
   const aliasMap = meta._aliasMap || {};
   const aliasPairs = Object.keys(aliasMap)
     .filter(function (orig) { return (meta.actors || []).some(function (a) { return String(a || '').replace(/♀/g, '').trim() === orig; }); })
@@ -1314,7 +1313,7 @@ function buildEntity(meta, item, forceCode, forceId) {
     detailSchema: 6,
     ratings: ratings
   };
-  // 演员头像按原名索引（meta.actorImages 的 key 是原名），显示名用 v3.7.9 归一后的规范名；
+  // 演员头像按原名索引（meta.actorImages 的 key 是原名），显示名用 归一后的规范名；
   // 演员 id 按规范名 hash，同一人不同名义归到同一演员；同片同人多名去重（保留首次出现，头像索引不变）。
   const cast = [];
   const castSeen = {};
@@ -1328,7 +1327,7 @@ function buildEntity(meta, item, forceCode, forceId) {
       : null;
     cast.push({ id: String(900000000 + hashNum(displayName, 90000000)), name: displayName, character: '', image: img, order: cast.length });
   });
-  // v4.7.1：演职人员栏默认不显示导演（SHOW_DIRECTOR=false），只列演员。
+  // 演职人员栏默认不显示导演（SHOW_DIRECTOR=false），只列演员。
   // 如需恢复导演，把 SHOW_DIRECTOR 改为 true 即可（导演名保留原名，不翻译）。
   const crew = (SHOW_DIRECTOR && meta.director)
     ? [{ id: String(900000000 + hashNum(meta.director, 90000000)), name: meta.director, job: 'Director', department: 'Directing', image: null }]
@@ -1354,7 +1353,7 @@ function buildEntity(meta, item, forceCode, forceId) {
   return { entityKey: entityKey, item: entityItem, cast: cast, crew: crew, images: images };
 }
 
-// ============ 手动匹配：单番号重新刮削（v3.8.0，v3.8.1 修保存失败，v3.9.0 列全部源） ============
+// ============ 手动匹配：单番号重新刮削（修保存失败，列全部源） ============
 // SenPlayer 手动匹配走两个独立端点，与自动刮削的 match/batch 不同：
 //   1) GET  /api/scrape/v1/search?query=<名称>...   -> 搜索结果列表
 //   2) POST /api/scrape/v1/media/batch  {items:[{id:<providerId>}]} -> 实体详情
@@ -1365,7 +1364,7 @@ function buildEntity(meta, item, forceCode, forceId) {
 // 严格番号识别：单 token、含数字、标准连字符番号(可多段)或短 字母+数字；
 // 普通片名(含空格)与「片名-年份」放行（见文件末尾自测）。
 function manualCodeFromQuery(query) {
-  // v4.2.3：先截断 "xxx(1)" / "xxx_1" 副本后缀，再做 _ -> - 归一化，
+  // 先截断 "xxx(1)" / "xxx_1" 副本后缀，再做 _ -> - 归一化，
   // 否则 "KV-151_1" 会变成 "KV-151-1" 被误判为多段番号。
   let s = stripCopySuffix(query).toUpperCase();
   if (!s) return null;
@@ -1381,7 +1380,7 @@ function manualCodeFromQuery(query) {
   return { code: code, raw: norm };
 }
 // 取 meta：优先缓存，否则刮削并写缓存；统一清洗演员名 + 归一后回调。
-// v3.8.1：严格番号校验——fetchMetaTube 的 fallback 模糊兜底可能返回别的番号
+// 严格番号校验——fetchMetaTube 的 fallback 模糊兜底可能返回别的番号
 //（实测搜 ONED-314 返回 NHDTC-01401）。若刮到的番号与查询番号不一致，必须按未命中放行：
 // 否则 search 结果的 providerId（用查询番号算）与 media/batch 的 entityKey（用返回番号算）
 // 会用不同 id，SenPlayer 按 id 在 entities 里找不到实体 ->「匹配保存失败」。
@@ -1402,9 +1401,9 @@ function manualGetMeta(code, cb) {
     use(meta);
   });
 }
-// v3.9.0：按番号拉 MetaTube 搜索到的「全部精确源」，不去详情、不设 provider 限制，供手动匹配列表选择。
+// 按番号拉 MetaTube 搜索到的「全部精确源」，不去详情、不设 provider 限制，供手动匹配列表选择。
 // cb(sources) — sources: [{provider, sid, title, releaseDate, cover, thumb, home}]；番号无精确源时 cb([])。
-// v4.1.0：抓 JavDB 并包装成 provider='JavDB' 候选源。手动匹配默认总是追加（不再仅在 MetaTube 无结果时兜底）。
+// 抓 JavDB 并包装成 provider='JavDB' 候选源。手动匹配默认总是追加（不再仅在 MetaTube 无结果时兜底）。
 function jdbSource(code, cb) {
   log('manual sources -> javdb ' + code);
   fetchJavDBFallback(code, code, function (meta) {
@@ -1442,7 +1441,7 @@ function manualSearchSources(code, cb) {
       });
     });
     log('manual sources ' + code + ' -> ' + sources.length + ' exact metatube source(s)');
-    // v4.0.0：JavDB 作为兜底；v4.1.0：改为默认总是追加（MetaTube 有/无结果都带上 JavDB）。抓取失败则保持 MetaTube 源不变。
+    // JavDB 作为兜底；改为默认总是追加（MetaTube 有/无结果都带上 JavDB）。抓取失败则保持 MetaTube 源不变。
     jdbSource(code, function (jdbSources) {
       const hasJdb = sources.some(function (s) { return s.provider === 'JavDB'; });
       const all = hasJdb ? sources : sources.concat(jdbSources);
@@ -1451,7 +1450,7 @@ function manualSearchSources(code, cb) {
     });
   });
 }
-// v3.9.0：源专属伪 id = hash(番号|provider|源id)，冲突时顺延，保证每个源独立且可稳定找回。
+// 源专属伪 id = hash(番号|provider|源id)，冲突时顺延，保证每个源独立且可稳定找回。
 function manualSourceId(code, provider, sid) {
   let id = 900000000 + hashNum(code + '|' + provider + '|' + sid, 90000000);
   let guard = 0;
@@ -1463,9 +1462,9 @@ function manualSourceId(code, provider, sid) {
   }
   return id;
 }
-// v3.9.0：按用户选中的源拉详情（绕过 fetchMetaTube 的「取首个源」），严格校验番号后回调 meta。
+// 按用户选中的源拉详情（绕过 fetchMetaTube 的「取首个源」），严格校验番号后回调 meta。
 function manualGetMetaFromSource(code, provider, sid, cb) {
-  // v4.0.0：JavDB 兜底源优先复用搜索阶段缓存（movieGet(code)），无缓存再抓网页。
+  // JavDB 兜底源优先复用搜索阶段缓存（movieGet(code)），无缓存再抓网页。
   let m = (provider === 'JavDB') ? movieGet(code) : movieGet(code + '|' + provider + '|' + sid);
   const use = function (meta) {
     if (!meta) return cb(null);
@@ -1487,8 +1486,8 @@ function manualGetMetaFromSource(code, provider, sid, cb) {
     if (!meta.cover && obj.data.cover_url) meta.cover = dmmPortrait(obj.data.cover_url);
     if (!meta.posterThumb && obj.data.thumb_url) meta.posterThumb = dmmPortrait(obj.data.thumb_url);
     meta.posterThumb = dmmPortrait(meta.posterThumb);
-    // v4.2.0：javbus 图不再置空，回图层补 Referer 正常显示。
-    // v4.2.6：JavBus 优先用 href 大图，失效才降级 sample 缩略图。
+    // javbus 图不再置空，回图层补 Referer 正常显示。
+    // JavBus 优先用 href 大图，失效才降级 sample 缩略图。
     const finishManual = function () {
       movieSet(code + '|' + provider + '|' + sid, meta);
       use(meta);
@@ -1503,9 +1502,9 @@ function manualGetMetaFromSource(code, provider, sid, cb) {
   });
 }
 
-// ============ JavDB HTML 源（v4.0.0 兜底，v4.1.0 手动匹配默认带上） ============
+// ============ JavDB HTML 源（兜底，手动匹配默认带上） ============
 // 自动刮削：MetaTube 全部源都搜不到时作兜底；手动匹配：作为候选源之一默认加入。
-// 从旧版 v2.17 移植精简解析链路（匿名、不带 Cookie；请求量小，两域名轮换）。
+// 从旧版 移植精简解析链路（匿名、不带 Cookie；请求量小，两域名轮换）。
 // 复用本脚本的 normalizeCode / later / log / MIN_GAP_MS。函数统一 jdb 前缀避免冲突。
 const JDB_BASES = ['https://javdb.com', 'https://javdb582.com']; // 主站优先，镜像兜底
 const JDB_UA = 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1';
@@ -1608,7 +1607,7 @@ function jdbActorImages(html, cover) {
   }
   return images;
 }
-// v4.2.8：JavDB 只保留女演员，丢弃男演员。
+// JavDB 只保留女演员，丢弃男演员。
 // JavDB 详情页演员栏里，女演员名字前带 ♀ 符号或红色/粉色字体（has-text-danger/text-danger/
 // is-danger/#ff3860/#e91e63/color:red），男演员带 ♂ 或无女性标记。判定依据来自同项目历史插件
 // 对 JavDB 结构的实测。返回干净艺名数组（已去 ♀♂ 符号）；判定不到女演员时返回空数组，由调用方决定是否降级。
@@ -1667,7 +1666,7 @@ function jdbParseDetail(html, code, detailUrl) {
   const rc = gv(['評分', '评分']).match(/(\d+)\s*(?:人|票|評價|评价)/);
   const tm = gv(['時長', '时长']).match(/(\d+)/);
   const slug = String(detailUrl).match(/\/v\/([A-Za-z0-9]+)/);
-  // v4.2.8：JavDB 只保留女演员。优先用性别标记（♀/红色字体）筛出女演员；
+  // JavDB 只保留女演员。优先用性别标记（♀/红色字体）筛出女演员；
   // 若页面结构变化一个都没识别到，降级退回全演员并去符号，避免漏数据。
   const allActors = gl(['演員', '演员']).map(function (a) { return String(a).replace(/[♀♂]/g, '').trim(); }).filter(Boolean);
   const actresses = jdbActressNames(html);
@@ -1699,11 +1698,11 @@ function jdbPageBad(status, text) {
   if (/type=["']password["']/i.test(t) && !/href=["']\/v\/[A-Za-z0-9]+/i.test(t)) return true;
   return false;
 }
-// v4.2.7：JavBus 详情预览图——优先用 #sample-waterfall/a 的 href（点开的大图，质量高）。
+// JavBus 详情预览图——优先用 #sample-waterfall/a 的 href（点开的大图，质量高）。
 // 只探测第一张大图：同一详情页的预览图来自同一批、状态一致，第一张失效
 //（302 到 now_printing 占位图 / 404 / 超时）则整批降级用同 <a> 内 <img src> 的
 // pics/sample/*.jpg（javbus 页面可正常显示的缩略图），否则整批用大图。自动刮削 + 手动匹配都走这里。
-// 解析不到配对时退回整页扫 pics/sample（v4.2.2 行为）。callback 返回最终 URL 数组，失败静默。
+// 解析不到配对时退回整页扫 pics/sample（行为）。callback 返回最终 URL 数组，失败静默。
 function fetchJavbusSamples(homepage, cb) {
   if (!homepage || !/javbus\.com/i.test(String(homepage))) return cb([]);
   const headers = {
@@ -1769,7 +1768,7 @@ function fetchJavbusSamples(homepage, cb) {
         seen[big] = 1;
         pairs.push({ big: big, sample: samp });
       }
-      // 解析不到配对：退回整页扫 pics/sample（v4.2.2 行为）
+      // 解析不到配对：退回整页扫 pics/sample（行为）
       if (!pairs.length) {
         const out = [];
         const seen2 = {};
@@ -1783,7 +1782,7 @@ function fetchJavbusSamples(homepage, cb) {
         }
         return finish(out);
       }
-      // v4.2.7：只探测第一张大图。同一详情页的预览图来自同一批、状态一致，
+      // 只探测第一张大图。同一详情页的预览图来自同一批、状态一致，
       // 第一张有效则整批用大图，失效则整批用对应 sample 缩略图。最多 20 张。
       const list = pairs.slice(0, 20);
       probeBig(list[0].big, function (ok) {
@@ -1807,7 +1806,7 @@ function jdbGetText(url, cb) {
   }, Math.max(0, slot - Date.now()));
 }
 // JavDB 兜底取数：搜索番号 -> 详情 -> 解析成与 mapMovieInfo 对齐的 meta。cb(meta|null)
-// v4.2.2：JavDB 兜底串行队列。批处理时多个无精确源番号（如 KV-151/XV-463）会同时
+// JavDB 兜底串行队列。批处理时多个无精确源番号（如 KV-151/XV-463）会同时
 // 触发兜底，并发搜 JavDB 会撞限流挑战页(jdbPageBad)导致全部失败；串行执行并在两次
 // 之间留间隔即可稳定命中。单独刮削无影响。
 const JDB_QUEUE = [];
@@ -1948,14 +1947,14 @@ function handleManualMedia() {
   });
   const ids = Object.keys(hits);
   if (!ids.length) { log('manual media passthrough (no mapped id)'); return $done({}); }
-  // v3.9.0：按「源伪 id」逐个取数（每个源独立），旧映射（无 provider）仍按番号取。
+  // 按「源伪 id」逐个取数（每个源独立），旧映射（无 provider）仍按番号取。
   const metas = {};
   let left = ids.length, emitted = false;
   const assemble = function () {
     if (emitted) return;
     emitted = true;
     const data = resp.data;
-    // v4.4.0：协议自适应。后端两个端点/不同客户端版本会返回 v2（components 字典）
+    // 协议自适应。后端两个端点/不同客户端版本会返回 v2（components 字典）
     // 或 v3（components 数组 + index）。旧版无条件强制成 v2，在 v3 请求下会把结构改坏。
     const isV3 = Number(data.transportVersion) === 3;
     if (!data.entities || typeof data.entities !== 'object' || Array.isArray(data.entities)) data.entities = {};
@@ -1969,21 +1968,21 @@ function handleManualMedia() {
     ids.forEach(function (id) {
       const rec = hits[id], meta = metas[id];
       if (!meta) return;
-      // v4.4.0：身份基准按协议版本分流（见头部 v4.4.0 说明）。
+      // 身份基准按协议版本分流（见头部 说明）。
       //  - v3（6.zip / 新版）：SenPlayer 用 result.entityKey 字段定位实体，自动刮削(match/batch)
       //    也是 v3 且用「番号 hash」作身份。手动匹配若继续用源伪 id，就成了同一番号两套身份，
       //    再次刮削时客户端因残留身份判「已匹配跳过」。故 v3 下统一用「番号 hash」，
       //    与自动刮削完全一致（不传 forceId，buildEntity 走 hashNum(code) 分支）。
       //  - v2（4.zip / 旧版）：SenPlayer 用 result.id 拼 entityKey 定位实体，必须三者 id 一致，
-      //    仍传 forceId=源伪 id（v4.3.0 已验证可保存），避免重现 4.zip「匹配保存失败」。
+      //    仍传 forceId=源伪 id（已验证可保存），避免重现 4.zip「匹配保存失败」。
       const built = isV3
         ? buildEntity(meta, { language: rec.lang || 'zh-CN' }, rec.code)
         : buildEntity(meta, { language: rec.lang || 'zh-CN' }, rec.code, Number(id));
-      // v4.4.0：组件结构按协议分流——
-      //  v3：components 是数组，实体内用 {name,index} 引用，图片用原始 {$tmdb}（与自动刮削 emit() 完全一致，
+      // 组件结构按协议分流——
+      //  v3：components 是数组，实体内用 {name,index} 引用，图片用原始 {$tmdb}（与自动刮削 emit 完全一致，
       //      cap5 已验证 SenPlayer 按此结构保存成功，且 result.id≠entityKey.id 也能落库）；
       //  v2：components 是 hash->内容 字典，实体内用 {name,revision} 引用，图片用 tmdbToV2 的 identity/sources
-      //      （4.zip 旧客户端结构，v4.3.0 已验证可保存）。
+      //      （4.zip 旧客户端结构，已验证可保存）。
       let cast, crew, images, compRefs;
       if (isV3) {
         cast = built.cast || [];
@@ -2011,7 +2010,7 @@ function handleManualMedia() {
         crew = (built.crew || []).map(function (c) {
           return { id: c.id, name: c.name, job: c.job, department: c.department, image: null };
         });
-        const revBase = id; // v3.9.0：用源伪 id 作 revision 基准，避免同番号多源引用冲突
+        const revBase = id; // 用源伪 id 作 revision 基准，避免同番号多源引用冲突
         const castRev = revisionHash(revBase + '|cast');
         const crewRev = revisionHash(revBase + '|crew');
         const imgRev = revisionHash(revBase + '|images');
@@ -2026,7 +2025,7 @@ function handleManualMedia() {
         if (String(data.results[i] && data.results[i].id) === id) { result = data.results[i]; break; }
       }
       if (!result) { result = { id: id }; data.results.push(result); }
-      // v4.4.0：v3 下 entityKey 已统一为「番号 hash」（与自动刮削一致），与原始空壳的源伪 id
+      // v3 下 entityKey 已统一为「番号 hash」（与自动刮削一致），与原始空壳的源伪 id
       // 实体不同；这里把旧空壳实体删掉，正是消除「已匹配跳过但无数据」的关键。
       // v2 下 entityKey 仍是源伪 id，与 result.id 一致，通常无旧键可清。
       const oldEntityKey = result.entityKey;
@@ -2040,7 +2039,7 @@ function handleManualMedia() {
       replaced++;
     });
     if (!replaced) { log('manual media no replacement'); return $done({}); }
-    // v4.4.0：不再强制改成 v2。v3 请求必须原样回 v3（保持 components 数组/index），
+    // 不再强制改成 v2。v3 请求必须原样回 v3（保持 components 数组/index），
     // 否则 SenPlayer v3 客户端拿到 v2 结构会把实体判成空壳。后端原始版本是多少就回多少。
     log('manual media replaced=' + replaced + ' ver=' + data.transportVersion + ' entities=' + Object.keys(data.entities).length);
     $done({ body: JSON.stringify(resp) });
@@ -2056,7 +2055,7 @@ function handleManualMedia() {
     if (rec.provider && rec.sid) {
       manualGetMetaFromSource(rec.code, rec.provider, rec.sid, got);
     } else {
-      manualGetMeta(rec.code, got); // 兼容 v3.8.1 旧映射（只有 code/lang）
+      manualGetMeta(rec.code, got); // 兼容 旧映射（只有 code/lang）
     }
   });
 }
@@ -2070,7 +2069,7 @@ function handleImage() {
   // 只读当前这一部的分片，且不检查 TTL（分片在就能回图，见 movieGetForImage）。
   const meta = movieGetForImage(code);
   const hit = meta ? { meta: meta } : null;
-  const isPreview = m[2] === 'p';   // v4.8.5：-pN- 预览剧照受落盘开关控制；其余始终落盘
+  const isPreview = m[2] === 'p';   // -pN- 预览剧照受落盘开关控制；其余始终落盘
   const isPoster = !m[2] && !/-c-v\d+\.jpg/i.test(url);
   let target = hit && hit.meta ? (hit.meta.posterThumb || hit.meta.cover) : null;
   // 老缓存里的 pl.jpg 横图也在这里转竖版，无需重刮即可显示竖版海报。
@@ -2083,18 +2082,18 @@ function handleImage() {
   }
   if (target) {
     const cover = target;
-    // v4.2.0：javbus 图已改为带 Referer 回图，不再需要「改用预览图兜底」；
+    // javbus 图已改为带 Referer 回图，不再需要「改用预览图兜底」；
     // 保留 cover 作为海报取图失败时的常规 fallback（302 前再试一次另一张图）。
     let fallback = isPoster && hit && hit.meta && hit.meta.cover && hit.meta.cover !== cover ? hit.meta.cover : null;
     log('image serve ' + code + (m[2] === 'a' ? ' actor' : '') +
       (isPreview ? (' preview/' + (artworkCacheOn() ? 'immutable' : 'no-store')) : ''));
-    // v4.2.0：javbus 图带同源 Referer + UA 回图（防盗链），其他源不带头。
-    // v4.2.1：手动跟随 3xx 重定向——DMM 预览图(jp-N.jpg)常 302 到 pics.dmm.com 实际 CDN，
+    // javbus 图带同源 Referer + UA 回图（防盗链），其他源不带头。
+    // 手动跟随 3xx 重定向——DMM 预览图(jp-N.jpg)常 302 到 pics.dmm.com 实际 CDN，
     //         旧版非 200 就 302 回原 URL 让 SenPlayer 直连（同样拿不到），详情预览图全挂。
     //         改为在 LOON 端跟到最终字节再回传；跨域名时按新 URL 重算 Referer。
-    // v4.5.0：无水印封面响应头（APP CDN 解码后的字节可能是 jpeg/png/webp）。
+    // 无水印封面响应头（APP CDN 解码后的字节可能是 jpeg/png/webp）。
     const imgDone = function (bytes, mime) {
-      // v4.8.5：仅预览剧照(-pN-)在落盘开关关闭时发 no-store 让 SenPlayer 不落盘；
+      // 仅预览剧照(-pN-)在落盘开关关闭时发 no-store 让 SenPlayer 不落盘；
       // 竖版海报、横版封面(-c)、演员头像(-a)始终 immutable 落盘，不受开关影响。
       const noCache = isPreview && !artworkCacheOn();
       const headers = noCache
@@ -2110,7 +2109,7 @@ function handleImage() {
           };
       return $done({ response: { status: 200, headers: headers, body: bytes } });
     };
-    // v4.5.0：JavDB 源图优先走 APP CDN 拿无水印封面（首字节 XOR 加密），
+    // JavDB 源图优先走 APP CDN 拿无水印封面（首字节 XOR 加密），
     // 成功则回解码后的无水印字节；任何失败降级原 URL 正常回图，绝不影响非 JavDB 源。
     const serveAppCover = function (origUrl, afterFail) {
       const appUrl = javdbAppCoverUrl(origUrl);
@@ -2203,7 +2202,7 @@ function handleResponse() {
     if (seen[ci.code]) return;
     seen[ci.code] = 1;
     const hit = movieGet(ci.code);
-    // v4.2.1：脏缓存自检——老版本"无精确项时保留模糊结果"会把 KVDD-151 当成 KV-151
+    // 脏缓存自检——老版本"无精确项时保留模糊结果"会把 KVDD-151 当成 KV-151
     // 写进缓存。命中缓存时若 meta.code 能解析出番号且明确与查询不符，丢掉重刮。
     // 解析不出时信任缓存（避免 JavDB/特殊格式 meta 被反复误删）。
     const hitCode = hit && normalizeCode(hit.code || (hit.slug || '').split('/').pop());
@@ -2215,12 +2214,12 @@ function handleResponse() {
     else toFetch.push(ci.code);
   });
 
-  // v3.7：先翻译（标题/简介字段/类别），再组装实体；译文随分片缓存，翻译失败保留原文。
+  // 先翻译（标题/简介字段/类别），再组装实体；译文随分片缓存，翻译失败保留原文。
   let emitted = false, translating = false;
   const finalize = function () {
     if (emitted || translating) return;
-    // v3.7.16：组装实体前清洗演员名脏数据（新鲜刮削与缓存命中都覆盖，幂等）。
-    // v3.7.9：随后做演员名归一，失败保持原名。
+    // 组装实体前清洗演员名脏数据（新鲜刮削与缓存命中都覆盖，幂等）。
+    // 随后做演员名归一，失败保持原名。
     const afterTranslate = function () {
       Object.keys(metas || {}).forEach(function (k) { cleanMetaActors(metas[k]); });
       attachAliasMaps(metas, function () { emit(); });
@@ -2323,7 +2322,7 @@ function handleStatus() {
   const idx = storeRead(CACHE_INDEX_KEY) || [];
   const actorIdx = storeRead(ACTOR_INDEX_KEY) || [];
   const nCache = idx.length, nActor = actorIdx.length;
-  // v4.8.3：统计待翻译条目数——所有未翻译且有可翻译内容的条目（含刮削时没开翻译的）
+  // 统计待翻译条目数——所有未翻译且有可翻译内容的条目（含刮削时没开翻译的）
   let nRetrans = 0;
   if (translateEnabled()) idx.forEach(function (code) {
     const m = movieGet(code);
@@ -2381,7 +2380,7 @@ function handleClearCache() {
   storeDelete(OLD_CACHE_KEY);
   storeDelete(OLD_ACTOR_KEY);
   storeDelete(REQ_KEY);
-  // v4.4.0：手动匹配的 伪id->番号 映射是「身份索引」，不是刮削缓存，清缓存不再删除。
+  // 手动匹配的 伪id->番号 映射是「身份索引」，不是刮削缓存，清缓存不再删除。
   // 删掉它会让已手动匹配的影片再点开时找不到番号 -> 空壳/再次判已匹配跳过。
   // 仅清掉 request 阶段临时暂存的 items（一次性数据），保留长期映射。
   storeDelete(MANUAL_ID_INDEX + '_req');
@@ -2395,7 +2394,7 @@ function handleClearCache() {
       '<p style="color:#888;font-size:13px">手动匹配的身份映射已保留（不再随缓存清除），已手动匹配的影片不会被清空。</p>' +
       '<p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>' } });
 }
-// v4.8.2：一键重译——把缓存里翻译失败(_transFail)的条目重新翻译并写回。
+// 一键重译——把缓存里翻译失败(_transFail)的条目重新翻译并写回。
 // 处理所有「未翻译」条目（含刮削时关翻译、翻译失败保留原文的）；成功固化译文，失败保留待下次。
 function handleRetranslate() {
   const htmlHead = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
@@ -2411,7 +2410,7 @@ function handleRetranslate() {
   const metas = {};
   idx.forEach(function (code) {
     const m = movieGet(code);
-    // v4.8.3：筛选放宽到所有「未翻译」条目——不再只认 _transFail。
+    // 筛选放宽到所有「未翻译」条目——不再只认 _transFail。
     //   刮削时翻译关闭(off)的条目既无 _translated 也无 _transFail，本次一并补翻；
     //   同时用 collectTranslatable 排除没有可翻译字段的条目，避免统计虚高/空跑。
     if (m && !m._translated && collectTranslatable(m).length) metas[code] = m;
