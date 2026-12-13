@@ -1,7 +1,18 @@
-# Senplayer-AVScrape v4.8.3 — MetaTube 源 + JavDB 兜底（B站免费翻译默认开启）
+# Senplayer-AVScrape v4.8.4 — MetaTube 源 + JavDB 兜底（B站免费翻译默认开启）
 
-> **部署方式**：v4.8.3 只改 js 内部逻辑（补翻筛选范围），**不用重新导入 lplugin**，直接覆盖 `Senplayer-AVScrape.js` 即可生效。若你还没导入过 v4.8.2 的 lplugin（含 `/retrans` 规则，timeout=90），需先删掉旧插件用当前 lplugin 重新导入一次，状态页才会出现「一键补翻」按钮。
-> ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）。
+> **部署方式**：**v4.8.4 必须重新导入 lplugin**（新增 `[Argument]` 翻译开关段，且各规则加了 `argument=[{translate}]`）——删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次，再覆盖 js。不重新导入则插件设置页不会出现翻译开关，脚本回退到代码常量（默认开启）。
+> ⚠️ 历史上 v3.8.0 起就必须重新导入 lplugin（新增了 3 条手动匹配规则，仅覆盖 js 不生效）。
+
+## v4.8.4：翻译开关移入 LOON 插件设置页（原生 switch，默认开启）
+
+翻译开关现在可以在 **LOON 插件设置界面**用一个原生开关控制，**默认打开**，不用再编辑 JS 常量：
+
+1. **重新导入 lplugin** 后，打开本插件的**设置页**，会出现开关「**翻译开关**」（默认开启）。
+2. 开 = 按默认后端（B站 Index-Translate）自动翻译标题/片商/系列/类别/简介正文；关 = 零上传、保留原文不翻译。**切换即时生效**，下一次刮削/补翻按新值走。
+3. 脚本读 `$argument.translate`，经 `activeTranslateBackend()` 统一：**开关关 → 强制 off；开关开 → 用脚本常量 `TRANSLATE_BACKEND` 选后端；没有这个参数（未重导 lplugin）→ 回退常量（默认 index=开启）**。
+4. 启动日志 `translate=…(plugin/legacy)`、状态页「翻译」行末尾的「插件设置开关/代码常量」标记，都能看到当前开关来源。
+
+**高级用法**：脚本配置区的 `TRANSLATE_BACKEND`（`index`/`deepl`/`off`）现在作为「开关打开时用哪个后端」及彻底禁用兜底——设成 `off` 则即使插件开关打开也不翻译（适合彻底禁用）。普通用户直接用插件开关即可，不用碰 JS。
 
 ## v4.8.3：一键补翻——刮削时没开翻译的条目也能单独翻译
 
