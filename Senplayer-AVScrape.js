@@ -9,124 +9,17 @@
 //   封面与演员头像走本地回图（handleImage），带长期 immutable 缓存头，由 SenPlayer 落盘。
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
-//   v3.4.0：每批番号由串行改为并发(MT_CONCURRENCY=5)，请求间隔 400~700ms 降到 150~300ms，
-//           网络等待重叠，大幅缩短批量刮削耗时；全局节流仍错开请求时隙，不会打爆后端。
-//   v3.5.0：改用两个自建后端 + 自动故障切换（首个失败即换下一个，故障后端冷却 10 分钟）。
-//   v3.6.0：主源详情缺预览图时（如 FANZA 的 ABP-984），从搜索结果其他候选源借预览图/封面补全。
-//   v3.7.0：DeepL API 把标题/简介(片商·系列·导演·演员)/类别标签翻成简体中文并缓存；
-//           简介去掉番号前缀；类别标签(• 分隔)再复制一份追加到标题后面。
-//   v3.7.1：fallback 搜索结果按番号精确过滤（避免 fuzzy 结果选错片/借错图）；
-//           DMM thumb 横版 pl.jpg 转竖版 ps.jpg；javbus.com 图片 403 时从候选源借 DMM 图；
-//           演职人员栏演员名保留日文原文（不翻译）。
-//   v3.7.2：演职人员栏导演名也保留原文（与演员栏一致，不翻译）。
-//   v3.7.3：默认关闭 DeepL 翻译，不向任何第三方上传文本、清空明文 key；
-//           即使旧缓存里已有译文也不再显示，标题/简介/类别全部保留日文原文。
-//   v4.6.0：新增 B站 Index-Translate 免费公网 API（免 key、OpenAI 兼容、35B-A3B、日译中），
-//           取代默认关闭且无 key 的 DeepL 成为默认翻译后端；TRANSLATE_BACKEND 可选 index/deepl/off。
-//           用「N| 逐行锚定」一次翻多条并精确对齐，复用原有译文缓存/并发/失败降级；
-//           关闭时(off)仍忽略旧缓存译文、不上传文本。注意 index 会把公开元数据上传公网第三方。
-//   v4.7.0：翻译字段调整——移除 director/actors（其译文在 buildEntity 从未被读取，属白上传），
-//           新增 summary 简介正文翻译（先压成单行避免破坏 N| 锚点；送翻与显示共用 flattenSummary）。
-//           演员栏/导演栏仍按历史设计保留原名；标题/片商/系列/分类/简介正文走译文。
-//   v4.7.1：演职人员栏默认不再显示导演（SHOW_DIRECTOR=false），只列演员；改 true 可恢复。
-//   v4.8.0：缓存只保留译文——译文固化到 meta 主字段、删除 _i18n、标记 _translated；
-//           旧缓存带 _i18n 者下次刮削自动重译并迁移；off 时不迁移、已固化条目仍显示译文。
-//   v4.8.2：一键重译——翻译失败(_transFail)条目写回缓存持久化，状态页显示「待重译 N 部」并给
-//           「一键重译」按钮，走 /javdb-cookie/retrans 批量重译写回；成功清标记、失败保留待下次。
-//           重译有 60s 看门狗防卡死；翻译关闭时按钮隐藏。lplugin 需重新导入（新增 retrans 规则）。
-//   v4.8.3：一键补翻——重译筛选从「仅 _transFail」放宽到「所有未翻译(!_translated)」条目，
-//           刮削时关翻译(off)的条目也能开翻译后单独补翻；用 collectTranslatable 排除无内容条目。
-//           状态页「待重译」改名「待翻译」、按钮改名「一键补翻」；路径/retrans 不变，不用重新导入 lplugin。
-//   v4.8.4：翻译开关移入 LOON 插件设置页原生 [Argument] switch（translate，默认 true=开启）。
-//           脚本读 $argument.translate 经 activeTranslateBackend() 统一：关→off、开→用代码常量后端、
-//           未传参(未重导 lplugin)→回退常量。启动日志 translate=...(plugin/legacy)。lplugin 需重新导入（新增 [Argument] + 各规则 argument）。
 //   v4.8.5：预览剧照落盘开关移入 LOON 插件设置页原生 [Argument] switch（artworkCache，默认 true=落盘）。
 //           只控制详情页预览剧照(-pN-)：开→immutable 落盘、关→no-store 不落盘省空间；
 //           posterThumb 竖版海报 / cover 横版封面(-c) / 演员头像(-a) 始终落盘不受影响。
 //           脚本经健壮的 pluginArg() 读取（兼容 $argument 为对象/数组/标量），优先级插件开关>默认值true。
 //           lplugin 需重新导入（新增 artworkCache switch + 各规则 argument 追加第二参数）；状态页显示当前值。
-//   v4.8.1：简介(overview)不再写入片商/系列，只保留「简介：summary」正文（标题/分类不变）。
-//   v3.7.6：标题 = 番号 + 标题 + 分类；SenPlayer 简介弹窗会自拼 [title] 在 overview 前，
-//           故 overview 不放番号+标题，避免重复。
-//   v3.7.8：summary 含换行时压成单行再拼进 overview（中日文断行直接接上，西文断行补空格，<br> 去掉）。
-//   v3.7.14：演员名归一走自建别名表 actor-aliases.txt（JavDB 有码+无码演员列表提取，规范名=JavDB 显示名）；
-//           未覆盖/歧义名保持原名，结果按演员逐个缓存，拉取失败保持原名、不阻断刮削。
-//   v3.7.15：清洗演员名脏数据：FANZA 括号别名「河北彩花（河北彩伽）」（连混入的广告 JS 一并剔除），
-//           MGS「白鳥麻央 22歳 大学生」(名字+年龄+身份)、多人空格串；按空格拆多人、去年龄/身份/括号备注，
-//           头像与别名归一走干净名，新刮削与老缓存都生效（头像 key 同步迁移）。
-//   v3.7.16：MGS 身份词改为以年龄锚点截断，不再依赖身份词表穷举：
-//           「瀧本雫葉さん 27歳 AV女優」->「瀧本雫葉さん」（AV女優/OL 等身份在年龄后一律丢弃），
-//           前导 tab 一并归一；多人串(不带年龄)仍按空格逐个拆。
-//   v3.8.0：新增「手动匹配」单番号重新刮削：拦截 search + media/batch 两个端点，
-//           仅当搜索词是番号(严格识别)时用 MetaTube 结果替换；非番号关键词原样放行、不影响正常影片。
-//           media/batch 用 search 阶段写入的 伪id->番号 映射找回番号、生成 transportVersion 2 实体。
-//           lplugin 需重新导入（新增 AVScrape-Search/MediaReq/MediaResp 三条规则）。
-//   v3.8.1：修复手动匹配点击搜索结果「匹配保存失败」：search 的 providerId 用查询番号算、
-//           但 buildEntity 用后端返回番号算 entityKey，番号被模糊匹配成别的片时两者 id 不一致，
-//           SenPlayer 按 id 找不到实体。现统一用查询番号作 id 基准；并对刮到的番号做严格校验，
-//           与查询番号不符一律放行（如搜 ONED-314 返回 NHDTC-01401 不再错配）。
-//   v3.9.0：手动匹配搜索改为列出 MetaTube 全部精确源（FANZA/MGS/JAV321/JavBus…）供选择，
-//           每个源独立伪 id = hash(番号|provider|源id)，标题带 [源名] 标记；点击后用选中源
-//           拉详情生成实体，entityKey 直接用该伪 id（与 results[0].id 一致）。非番号/无精确源放行。
-//   v4.0.0：新增 JavDB 网页兜底源。MetaTube 全部源都搜不到番号时（自动刮削 fetchMetaTube 的
-//           notfound 分支、手动匹配 manualSearchSources 无精确源），改用 JavDB 匿名网页抓取
-//           （/search 找详情 -> /v/<slug> 解析标题/演员/封面/预览/片商/评分），解析成与 mapMovieInfo
-//           对齐的 meta 后走原有 buildEntity。两域名(javdb.com/javdb582.com)轮换、结果按番号缓存。
-//           兜底请求量极小，不引入 Cookie 捕获。
-//   v4.1.0：手动匹配改为默认总是把 JavDB 结果加入候选列表（不再只在 MetaTube 无精确源时才兜底）：
-//           manualSearchSources 拉完 MetaTube 全部精确源后，无条件再抓一次 JavDB 追加为 [JavDB] 候选，
-//           用户可在多个源之间自由选择；JavDB 抓取失败则保持 MetaTube 源列表不变。自动刮削的 JavDB
-//           兜底逻辑不变（仍仅在 MetaTube 全部无结果时触发）。
-//   v4.2.0：JavBus 图片不再置空丢弃。javbus.com 是防盗链 403——请求带同源 Referer 即可正常 200，
-//           故改为在图片回图(handleImage)时按域名补 Referer + UA 取回字节，封面/竖图/详情页预览图
-//           全部保留；移除 isBlockedImage 的各处置空与过滤逻辑。
-//   v4.2.1：① 回图手动跟随 3xx 重定向（DMM jp-N.jpg 预览图 302 到 pics.dmm.com，旧版当失败）；
-//           ② 搜索无精确番号时不再保留模糊结果，改为继续下一查询词并最终走 JavDB 兜底
-//           （避免 KV-151 错取 KVDD-151、XV-463 错取 PXVR-463 且不兜底）。
-//   v4.2.2：① JavDB 兜底改串行队列（批处理多番号同时兜底会撞 JavDB 限流而全部失败，
-//           导致 KV-151/XV-463 单刮成功、合刮被丢弃）；429/503 也改走兜底而非直接放弃。
-//           ② JavBus 源从详情页 #sample-waterfall 抓可正常显示的 pics/sample 预览图，
-//           覆盖 MetaTube 返回的失效 DMM jp-N.jpg 占位图（如 MSFH-007）。
-//   v4.2.3：番号末尾副本标记截断——文件名带 "(1)" / "（1）" / "_1" / "_2" 时，
-//           刮削只取括号/下划线之前的主体番号（如 KV-151_1 -> KV-151、ABP-984(1) -> ABP-984）。
-//           在 normalizeCode 删除下划线、manualCodeFromQuery 把 _ 换成 - 之前先剥离，
-//           避免被黏成 KV-1511 或误判成多段番号；自动刮削与手动匹配均生效。
-//   v4.2.4：副本截断补强——先去文件扩展名（ADN-006(1).mp4 的 (1) 否则被扩展名挡在中间剥不到）；
-//           副本括号只认纯数字内容（避免把 [ADN-006] 番号外壳当副本剥掉），并在末尾单独去外壳括号。
-//   v4.2.5：兼容新版 SenPlayer 的 match/batch 请求结构 items[].members[]（type=tv, episode=N）——
-//           番号与 member.id 都挂在 member 上，旧代码只认 item 上的字段导致全部跳过、根本不进源搜索。
-//           现在逐 member 识别番号、member.id 对应 results[].id，老结构仍兼容。
-//   v4.2.6：JavBus 预览图改为优先用 #sample-waterfall/a 的 href 大图（高质量），
-//           探测失效（302 到 now_printing / 404 / 超时）才降级用同 <a> 内 pics/sample 缩略图；
-//           自动刮削 + 手动匹配都走 fetchJavbusSamples。解析不到配对则退回整页扫 sample。
-//   v4.2.7：预览图状态判定从「逐张探测」改为「只探测第一张大图」——同一详情页预览图来自同一批、
-//           状态一致，第一张有效则整批用大图、失效则整批降级 sample，省去 19 次多余探测请求。
-//   v4.2.8：JavDB 源只保留女演员——用 ♀ 符号/红色字体 class 判定女演员，丢弃男演员；
-//           一个女演员都识别不到时降级退回全演员，避免页面结构变化导致漏数据。
-//   v4.2.9：统一手动匹配与自动刮削的实体身份——手动匹配 entityKey 从「hash(番号|源)」
-//           改回「hash(番号)」，与自动刮削一致，消除同一番号双实体（删除不干净、再次刮削
-//           「已匹配跳过」但媒体库无数据）。result.id 仍用源伪 id 供点选、revision 仍按源区分。
-//   v4.3.0：修复 v4.2.9 引入的「匹配保存失败」回归。SenPlayer 手动匹配按 result.id 拼
-//           tmdb:movie:<id>:<lang> 去 entities 找实体，要求 entityKey 的 id == result.id。
-//           v4.2.9 把 entityKey 改成番号 hash 破坏等式（4.zip 抓包：请求 id=962548440，
-//           替换后 entityKey 却成 956455873），SenPlayer 找不到实体 -> 保存失败。
-//           现回退：手动匹配 entityKey 恢复用源伪 id（与 result.id 一致）。双实体的副作用
-//           改由「删除时按番号清理同组实体」处理，不再牺牲 entityKey 一致性。
-//   v4.4.0：修复「手动匹配的视频再次自动刮削被判『已匹配跳过』但媒体库无数据」。
-//           根因（5.zip/6.zip 抓包）：① 身份分裂——自动刮削(match/batch, v3)用「番号 hash」
-//           作 entityKey，手动匹配 v4.3.0 用「源伪 id」，同一番号两套身份，客户端据残留身份
-//           判『已匹配』跳过；② 协议不匹配——manual media 强制 transportVersion=2 且把
-//           components 写成字典，而 v3 请求要的是 components 数组 + {name,index} 引用，
-//           结构被改坏 -> 空壳；③ LOON App「清除脚本数据」抹掉 伪id->番号 映射后不可还原。
-//           修复：按 transportVersion 分流——v3 下手动匹配 entityKey 统一用「番号 hash」
-//           （与自动刮削同一身份），components 用数组/index、图片用原始 $tmdb；v2 下保持
-//           源伪 id + 字典/revision + tmdbToV2（4.zip 已验证）；不再强制改 transportVersion。
-//           同时去掉伪id映射 24h 过期、状态页清缓存不再删身份映射，降低映射丢失概率。
-//   v4.5.0：JavDB 源图片替换为「JavDB APP CDN 无水印封面」（参考 laosiji-new.js）。
-//           JavDB 网页版 /covers/ /thumbs/ 图带水印；APP 走独立 CDN，返回「首字节 XOR」加密图片。
-//           handleImage 回图时，JavDB 图片 URL 先转 https://tp.spfcas.com/rhe951l4q/{covers|small_covers}/<name>/<file>.jpg，
-//           取回字节后按首字节 XOR 解密得无水印大图（magic bytes 校验），成功即回图；失败/非 JavDB 源一律降级原流程。
-//           实测 YnY86：CDN 200(136150B)，首字节 0x29，XOR 解码得完整 800x536 无水印 JPEG。
+//   v4.8.4：翻译开关移入 LOON 插件设置页原生 [Argument] switch（translate，默认 true=开启）。
+//           脚本读 $argument.translate 经 activeTranslateBackend() 统一：关→off、开→用代码常量后端、
+//           未传参(未重导 lplugin)→回退常量。启动日志 translate=...(plugin/legacy)。lplugin 需重新导入（新增 [Argument] + 各规则 argument）。
+//   v4.8.3：一键补翻——重译筛选从「仅 _transFail」放宽到「所有未翻译(!_translated)」条目，
+//           刮削时关翻译(off)的条目也能开翻译后单独补翻；用 collectTranslatable 排除无内容条目。
+//           状态页「待重译」改名「待翻译」、按钮改名「一键补翻」；路径/retrans 不变，不用重新导入 lplugin。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
