@@ -1,5 +1,5 @@
 #!name=Senplayer-AVScrape (AV番号刮削)
-#!desc=用 MetaTube Server API 刮削番号：自动刮削(match/batch，无精确番号或搜不到时 JavDB 兜底)+手动匹配(search+media/batch，列出全部精确源并默认含 JavDB 结果供选择)，非番号放行不影响正常影片；标题=番号+标题+分类，简介=仅简介正文(v4.8.1起不再写片商/系列)；v4.8.3状态页新增「一键补翻」(所有未翻译条目含刮削时关翻译的/翻译失败的，点按钮批量翻译写回缓存，不用重新刮削)；番号精确过滤、脏缓存自检、兼容新版items[].members[]请求(否则不进源搜索)、番号副本后缀截断(xxx(1)/xxx_1/xxx(1).mp4/[xxx] 只取主体番号)、JavDB 兜底串行防限流且只保留女演员(丢弃男演员)、竖版海报、javbus 图带 Referer 回图、预览图只探测第一张决定整批(href大图有效用大图、失效降级详情页sample图)、v4.4.0修复手动匹配影片再自动刮削被判已匹配跳过但空壳(身份分裂+协议不匹配：v3手动匹配entityKey统一番号hash且components数组/index、v2仍源伪id+字典/revision、不再强制改transportVersion)，伪id映射长期化且清缓存不删；v4.5.0 JavDB源图片回图时改走APP CDN无水印封面(c0.jdbstatic.com/jdbstatic的covers/thumbs转tp.spfcas.com/rhe951l4q路径、返回字节首字节XOR解密得无水印大图、magic校验、失败或非JavDB源降级原图)；演员名清洗（FANZA括号别名/MGS年龄身份串/广告垃圾）+归一（JavDB 显示名）；v4.6.0 翻译默认开启走B站Index-Translate免费API(免key、逐行锚定批量译简体、番号级缓存、失败保留原文；v4.7.0译标题/片商/系列/分类/简介正文，演员保留原名不译、简介先压单行防错位；v4.7.1演职人员栏不显示导演只列演员(SHOW_DIRECTOR开关可恢复)；v4.8.0译文固化到主字段缓存只留译文不再双份(旧缓存自动迁移、off不迁移)；TRANSLATE_BACKEND可切index/deepl/off，off则零上传保留原文)；图片落盘 SenPlayer。
+#!desc=用 MetaTube Server API 刮削番号：自动刮削(match/batch，无精确番号或搜不到时 JavDB 兜底)+手动匹配(search+media/batch，列出全部精确源并默认含 JavDB 结果供选择)，非番号放行不影响正常影片；标题=番号+标题+分类，简介=仅简介正文(v4.8.1起不再写片商/系列)；v4.8.3状态页新增「一键补翻」(所有未翻译条目含刮削时关翻译的/翻译失败的，点按钮批量翻译写回缓存，不用重新刮削)；番号精确过滤、脏缓存自检、兼容新版items[].members[]请求(否则不进源搜索)、番号副本后缀截断(xxx(1)/xxx_1/xxx(1).mp4/[xxx] 只取主体番号)、JavDB 兜底串行防限流且只保留女演员(丢弃男演员)、竖版海报、javbus 图带 Referer 回图、预览图只探测第一张决定整批(href大图有效用大图、失效降级详情页sample图)、v4.4.0修复手动匹配影片再自动刮削被判已匹配跳过但空壳(身份分裂+协议不匹配：v3手动匹配entityKey统一番号hash且components数组/index、v2仍源伪id+字典/revision、不再强制改transportVersion)，伪id映射长期化且清缓存不删；v4.5.0 JavDB源图片回图时改走APP CDN无水印封面(c0.jdbstatic.com/jdbstatic的covers/thumbs转tp.spfcas.com/rhe951l4q路径、返回字节首字节XOR解密得无水印大图、magic校验、失败或非JavDB源降级原图)；演员名清洗（FANZA括号别名/MGS年龄身份串/广告垃圾）+归一（JavDB 显示名）；v4.6.0 翻译默认开启走B站Index-Translate免费API(免key、逐行锚定批量译简体、番号级缓存、失败保留原文；v4.7.0译标题/片商/系列/分类/简介正文，演员保留原名不译、简介先压单行防错位；v4.7.1演职人员栏不显示导演只列演员(SHOW_DIRECTOR开关可恢复)；v4.8.0译文固化到主字段缓存只留译文不再双份(旧缓存自动迁移、off不迁移)；TRANSLATE_BACKEND可切index/deepl/off，off则零上传保留原文；v4.8.4翻译开关移入本插件设置页原生开关「翻译」(默认开，关掉即保留原文不上传，即时生效不用改JS/不用重刮)；图片落盘 SenPlayer。
 #!author=Muse
 #!icon=https://raw.githubusercontent.com/Loon0x00/loon/main/icon.png
 #!homepage=https://javdb.com/javdb-cookie/status
@@ -9,23 +9,27 @@
 #   源优先级沿用服务端默认；封面/预览/演员头像走本地回图，带长期缓存头由 SenPlayer 落盘。
 # ★ 部署：覆盖同名 Senplayer-AVScrape.js；v3.8.0 新增了手动匹配规则，需删旧插件后重新导入本 lplugin。
 # ★ 手动匹配：媒体库选中番号视频 → 手动匹配 → 名称填番号 → 搜索，即可用 MetaTube 重新刮削；非番号片名不变。
+# ★ 插件设置页有原生开关「翻译」(v4.8.4，默认开)：关掉即保留原文、不上传第三方；即时生效。
 # ★ 状态/清缓存/一键补翻：https://javdb.com/javdb-cookie/status
-#   v4.8.2 起需重新导入本 lplugin（新增 /retrans 重译规则，timeout=90）。v4.8.3 只改js不用重导。
+#   v4.8.4 必须重新导入本 lplugin（新增 [Argument] 翻译开关 + 各规则 argument）。v4.8.2 新增 /retrans 规则(timeout=90)。
 #   配置与自建后端见《Senplayer-AVScrape.md》。
 # ★ 关键前提：[MITM] hostname 必须包含刮削节点，否则 LOON 不解密 HTTPS，脚本读不到请求体。
 #   已内置 *.senmuse.com（含任意地区节点）、image.tmdb.org 与控制页域名 javdb.com。
 #   若抓包无 [AVScrape] 日志：确认已信任 LOON CA，并重新导入本插件一次。
 
+[Argument]
+translate = switch,true,翻译开关（开=自动翻译标题/简介为简体中文，关=保留原文不上传）
+
 [Script]
-http-request ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, requires-body=true, timeout=5, tag=AVScrape-Req
-http-response ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, requires-body=true, timeout=120, tag=AVScrape-Resp
+http-request ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, requires-body=true, timeout=5, tag=AVScrape-Req, argument=[{translate}]
+http-response ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, requires-body=true, timeout=120, tag=AVScrape-Resp, argument=[{translate}]
 # 手动匹配（单番号重新刮削）：search 仅拦截响应；media/batch 需在请求阶段捕获 body 再在响应阶段替换
-http-response ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/search\? script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, requires-body=true, timeout=120, tag=AVScrape-Search
-http-request ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/media/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, requires-body=true, timeout=5, tag=AVScrape-MediaReq
-http-response ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/media/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, requires-body=true, timeout=120, tag=AVScrape-MediaResp
-http-request ^https://image\.tmdb\.org/t/p/[^/]+/javdb/ script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, timeout=5, tag=AVScrape-Img
-http-request ^https://javdb\.com/javdb-cookie/(status|clear) script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, timeout=5, tag=AVScrape-Status
-http-request ^https://javdb\.com/javdb-cookie/retrans script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, timeout=90, tag=AVScrape-Retrans
+http-response ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/search\? script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, requires-body=true, timeout=120, tag=AVScrape-Search, argument=[{translate}]
+http-request ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/media/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, requires-body=true, timeout=5, tag=AVScrape-MediaReq, argument=[{translate}]
+http-response ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/media/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, requires-body=true, timeout=120, tag=AVScrape-MediaResp, argument=[{translate}]
+http-request ^https://image\.tmdb\.org/t/p/[^/]+/javdb/ script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, timeout=5, tag=AVScrape-Img, argument=[{translate}]
+http-request ^https://javdb\.com/javdb-cookie/(status|clear) script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, timeout=5, tag=AVScrape-Status, argument=[{translate}]
+http-request ^https://javdb\.com/javdb-cookie/retrans script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, timeout=90, tag=AVScrape-Retrans, argument=[{translate}]
 
 [MITM]
 hostname = *.senmuse.com, image.tmdb.org, javdb.com
