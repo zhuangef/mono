@@ -1,9 +1,23 @@
-# Senplayer-AVScrape v4.10.0 — MetaTube 源 + JavDB 兜底（B站免费翻译默认开启）
+# Senplayer-AVScrape v4.11.0 — MetaTube 源 + JavDB 兜底（B站免费翻译默认开启）
 
-> **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可；但 **v4.10.0 改了 lplugin 规则（新增 setartwork 路径），必须重新导入 lplugin**（删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次），否则状态页的切换按钮点了没反应。
+> **部署方式**：**v4.11.0 必须重新导入 lplugin**（删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次）——本版新增了 `[Argument]` 原生开关，仅覆盖 js 不重新导入不会出现开关。js 覆盖同名即可。
 > ⚠️ 历史上 v3.8.0 起就必须重新导入 lplugin（新增了 3 条手动匹配规则，仅覆盖 js 不生效）。
 
-## v4.10.0：落盘开关改为插件主页一键切换（不用再改 JS）
+## v4.11.0：落盘开关移入 LOON 插件设置界面（原生开关）
+
+预览剧照落盘开关现在是真正的 **LOON 插件设置项**，不再靠手改 JS 或状态页按钮：
+
+1. 在 LOON 的**插件列表 → 本插件设置页**，会出现一个开关「**预览剧照落盘**」（默认开启）。
+2. **开启**（默认）：预览剧照带 `immutable` 落盘头；**关闭**：预览剧照改发 `no-store`，SenPlayer 不落盘、每次浏览重新回图省空间。
+3. 切换**即时生效**，下一次回图即按新值；建议清一次 SenPlayer 自身图片缓存再实测。状态页会显示当前值，并标注「由插件设置控制」。
+
+实现（参考官方插件写法）：`lplugin` 用 `[Argument]` 声明 `artworkCache = switch,true,...`，各规则 `argument=[{artworkCache}]` 传参，脚本读 `$argument.artworkCache`（Boolean，兼容老式传参的字符串 `true/false/1/0`）。
+
+**优先级**：`$argument`（插件设置） > v4.10.0 的持久化值（状态页按钮） > 脚本默认值 `true`。即重新导入 lplugin 后，插件设置开关为准；没重新导入时，旧状态页按钮仍可用（状态页会自动识别并显示对应入口）。
+
+> 只作用于详情页预览剧照（`-pN-`）；竖版海报、横版封面（`-c`）、演员头像（`-a`）始终落盘，不受影响。落盘与否最终仍取决于 SenPlayer 图片库是否遵守 `Cache-Control`。
+
+## v4.10.0：落盘开关改为插件主页一键切换（v4.11.0 起改由插件设置控制，此方式保留作兼容）
 
 预览剧照落盘开关现在可以在 **LOON 插件界面快捷设置**，不必编辑脚本文件：
 
