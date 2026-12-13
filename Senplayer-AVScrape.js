@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.12.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.8.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -31,20 +31,6 @@
 //   v4.7.1：演职人员栏默认不再显示导演（SHOW_DIRECTOR=false），只列演员；改 true 可恢复。
 //   v4.8.0：缓存只保留译文——译文固化到 meta 主字段、删除 _i18n、标记 _translated；
 //           旧缓存带 _i18n 者下次刮削自动重译并迁移；off 时不迁移、已固化条目仍显示译文。
-//   v4.9.0：新增图片落盘开关 ARTWORK_LOCAL_CACHE（默认 true=保持现状）。仅预览剧照(-pN-)
-//           受控：关掉后回图改发 no-store，SenPlayer 不落盘、每次浏览重新回图，省本地空间；
-//           竖版海报、横版封面(-c)、演员头像(-a)不受影响，始终 immutable 落盘。
-//   v4.10.0：落盘开关改为状态页一键切换，不再手改 JS。默认值 ARTWORK_LOCAL_CACHE_DEFAULT 可被
-//           $persistentStore(ARTWORK_CACHE_KEY) 覆盖；状态页加开关按钮，走 /javdb-cookie/setartwork?on=1|0
-//           写入并回跳；回图时 artworkCacheOn() 实时读取。lplugin 需重新导入（新增 setartwork 规则）。
-//   v4.11.0：落盘开关正式移入 LOON 插件设置界面（[Argument] switch，参考官方/参考插件写法）。
-//           lplugin 声明 artworkCache=switch，规则 argument=[{artworkCache}] 传入，脚本读 $argument.artworkCache
-//           （Boolean）；优先级 $argument > v4.10.0 持久化 > 默认值。状态页检测到插件开关则只读并提示去插件设置改。
-//           lplugin 必须重新导入（新增 [Argument] 段 + 各规则 argument）。
-//   v4.12.0：修复「翻译失败拖垮批量刮削」——网络层失败 status=0（DNS/TLS/连接/超时）不再重试，
-//           直接降级保留原文并熔断本次运行（避免多批次反复卡）；单次超时 30s→10s；仅 429/5xx 重试 1 次；
-//           translateMetas 加 14s 总预算看门狗，即便底层不回调也强制放行 emit，绝不卡住 $done。
-//           症状：批量刮削变慢/超时无响应 + 日志出现 index translate failed status=0。
 //   v3.7.6：标题 = 番号 + 标题 + 分类；SenPlayer 简介弹窗会自拼 [title] 在 overview 前，
 //           故 overview 不放番号+标题，只留 片商：X；系列：X；简介：summary，避免重复。
 //   v3.7.8：summary 含换行时压成单行再拼进 overview（中日文断行直接接上，西文断行补空格，<br> 去掉）。
@@ -160,7 +146,7 @@ const GAP_JITTER_MS = 150;
 //   免费公网、免 key、OpenAI 兼容；35B-A3B 旗舰，覆盖 150 语种含日语。
 //   端点 chat/completions；用「N| 逐行锚定」提示词一次翻多条并精确对齐。
 //   注意：这是公网第三方服务，开启后会把公开元数据(番号/片商/演员等)上传。
-const TRANSLATE_BACKEND = 'off';    // 'index' | 'deepl' | 'off'
+const TRANSLATE_BACKEND = 'index';    // 'index' | 'deepl' | 'off'
 const INDEX_API = 'https://index-translate.bilibili.com/v1/chat/completions';
 const INDEX_MODEL = 'Index-Translate-35B-A3B';
 const INDEX_TARGET = '简体中文';       // 目标语言（写在提示词里）
@@ -173,47 +159,8 @@ const DEEPL_SOURCE = 'JA';            // DeepL 强制源语言，避免日文人
 const DEEPL_BATCH = 50;               // DeepL 单请求文本条数上限
 const TRANS_CONCURRENCY = 3;          // 同时发出的翻译请求数（避免被风控/限流）
 const TRANS_MIN_GAP_MS = 120;         // 相邻翻译请求最小间隔
-const TRANS_TIMEOUT_MS = 10000;       // v4.12.0：单次翻译超时 30s→10s。网络不通(status=0)时不再空等 30s。
-const TRANS_BUDGET_MS = 14000;        // v4.12.0：整个翻译阶段总预算看门狗——到点强制放行 emit，绝不卡住刮削。
-// v4.12.0：网络层失败(status=0 = DNS/TLS/连接失败/超时)不再重试。
-//   理由：这种失败重试通常仍不通，只会把「一次刮削」拖成 2×超时 甚至多批次累积。
-//   仅对服务端明确可恢复的 429/5xx 重试 1 次；status=0 直接降级保留原文并熔断本次运行。
-const TRANS_RETRY_ON_NETWORK = false;
+const TRANS_TIMEOUT_MS = 30000;       // 单次翻译超时（大模型 30s 更稳）
 const SHOW_DIRECTOR = false;          // v4.7.1：演职人员栏是否显示导演；默认关闭，只显示演员
-// ---- 图片落盘（v4.9.0 开关 / v4.10.0 状态页切换 / v4.11.0 插件设置原生开关）----
-// 预览剧照（伪路径 -pN-）是否让 SenPlayer 落盘缓存。
-//   v4.11.0 主入口：LOON 插件设置界面的 [Argument] switch「预览剧照落盘」，脚本读 $argument.artworkCache
-//     （规则里 argument=[{artworkCache}] 传入；lplugin 需重新导入才有该开关）。
-//   ARTWORK_LOCAL_CACHE_DEFAULT：默认值（true=保持现状，immutable 落盘）。
-//   ARTWORK_CACHE_KEY：v4.10.0 状态页切换的持久化值，仅作兼容回退——没重新导入 lplugin、读不到 $argument 时用它。
-// 设为不落盘时回图发 no-store：SenPlayer 不落盘，每次浏览重新走 LOON 回图。
-// 注意：竖版海报、横版封面(-c)、演员头像(-a)不受此开关影响，始终落盘。
-// 落盘与否最终取决于 SenPlayer 图片库是否遵守 Cache-Control；切换后建议清一次图片缓存再实测。
-const ARTWORK_LOCAL_CACHE_DEFAULT = true;
-const ARTWORK_CACHE_KEY = 'avs_artwork_cache_v1';   // '1'=落盘 '0'=不落盘；兼容 v4.10.0 状态页设置
-// 实时读取：优先插件设置开关($argument)，其次旧持久化值，最后默认值。
-function artworkCacheOn() {
-  try {
-    if (typeof $argument !== 'undefined' && $argument) {
-      const a = $argument.artworkCache;
-      if (a !== undefined && a !== null) {
-        if (typeof a === 'boolean') return a;
-        const s = String(a).toLowerCase();
-        if (s === 'true' || s === '1') return true;
-        if (s === 'false' || s === '0') return false;
-      }
-    }
-  } catch (e) {}
-  const v = $persistentStore.read(ARTWORK_CACHE_KEY);
-  return (v === null || v === undefined || v === '') ? ARTWORK_LOCAL_CACHE_DEFAULT : (String(v) === '1');
-}
-// v4.11.0：插件设置开关是否可用（lplugin 已重新导入并传了 argument）。
-// 控制页据此决定显示「去插件设置改」还是保留旧的状态页按钮（兼容未重新导入的情况）。
-function pluginArtworkArgAvailable() {
-  try {
-    return (typeof $argument !== 'undefined' && $argument && $argument.artworkCache !== undefined);
-  } catch (e) { return false; }
-}
 // ---- 演员名归一（v3.7.14，自建别名表） ----
 // 同一演员的不同名字（曾用名/日文原名等）统一显示为自建表中的规范名（JavDB 显示名，中文名）。
 // 别名表 actor-aliases.txt 与插件同仓库（JavDB 有码+无码演员列表批量提取，一行一个演员、
@@ -327,16 +274,7 @@ function indexTranslate(texts, cb) {
   let attempt = 0, settled = false;
   const finish = function (out) { if (settled) return; settled = true; cb(out); };
   const retryOrFail = function (status) {
-    // v4.12.0：status=0 是网络层失败（DNS/TLS/连接/超时）。这种失败重试通常还是不通，
-    //   只会把刮削拖长。直接降级保留原文，并熔断本次运行内后续翻译，避免多批次反复卡。
-    if (status === 0 && !TRANS_RETRY_ON_NETWORK) {
-      _deeplDisabled = true;
-      log('index translate network fail status=0 n=' + texts.length + ' -> disable translate this run');
-      return finish(null);
-    }
-    // 仅服务端明确可恢复错误 429/5xx 重试 1 次（不再对 status=0 重试）。
-    const retryable = (status === 429 || status >= 500);
-    if (retryable && attempt < 2) {
+    if (attempt < 2 && (status === 0 || status === 429 || status >= 500)) {
       log('index translate retry status=' + status + ' attempt=' + attempt);
       return later(send, 600 * attempt);
     }
@@ -363,9 +301,6 @@ function indexTranslate(texts, cb) {
     return outs;
   };
   const send = function () {
-    // v4.12.0：并发批次下，若另一批已因网络失败熔断，本批尚未发出的请求直接降级，
-    //   不再产生多余的网络请求（配合「status=0 熔断本次运行」）。
-    if (_deeplDisabled) return finish(null);
     attempt++;
     let done = false;
     later(function () { if (!done) { done = true; retryOrFail(0); } }, TRANS_TIMEOUT_MS);
@@ -412,14 +347,7 @@ function deeplTranslate(texts, cb) {
   let attempt = 0, settled = false;
   const finish = function (out) { if (settled) return; settled = true; cb(out); };
   const retryOrFail = function (status) {
-    // v4.12.0：同 index——网络层失败(status=0)不重试，降级并熔断本次运行。
-    if (status === 0 && !TRANS_RETRY_ON_NETWORK) {
-      _deeplDisabled = true;
-      log('deepl network fail status=0 n=' + texts.length + ' -> disable translate this run');
-      return finish(null);
-    }
-    const retryable = (status === 429 || status === 529 || status >= 500);
-    if (retryable && attempt < 2) {
+    if (attempt < 2 && (status === 0 || status === 429 || status === 529 || status >= 500)) {
       log('deepl retry status=' + status + ' attempt=' + attempt);
       return later(send, 600 * attempt);
     }
@@ -427,7 +355,6 @@ function deeplTranslate(texts, cb) {
     finish(null);
   };
   const send = function () {
-    if (_deeplDisabled) return finish(null); // v4.12.0：并发批次熔断后不再发多余请求
     attempt++;
     let done = false;
     later(function () { if (!done) { done = true; retryOrFail(0); } }, TRANS_TIMEOUT_MS);
@@ -548,9 +475,6 @@ function translateMetas(metas, cb) {
   if (cur.length) chunks.push(cur);
   let left = chunks.length, finished = false, next = 0;
   const done = function () { if (!finished) { finished = true; cb(); } };
-  // v4.12.0：翻译阶段总预算看门狗——即便底层 $httpClient 卡住不回调（LOON 偶发），
-  //   到点也强制放行 emit()，绝不因翻译阻断整个刮削响应（顶多这批保留原文）。
-  later(done, TRANS_BUDGET_MS);
   const run = function () {
     if (next >= chunks.length) return;
     const chunk = chunks[next++];
@@ -2182,28 +2106,17 @@ function handleImage() {
     // 保留 cover 作为海报取图失败时的常规 fallback（302 前再试一次另一张图）。
     let fallback = isPoster && hit && hit.meta && hit.meta.cover && hit.meta.cover !== cover ? hit.meta.cover : null;
     log('image serve ' + code + (m[2] === 'a' ? ' actor' : ''));
-    // v4.9.0：仅「预览剧照」(-pN-)受落盘开关控制；竖版海报、横版封面(-c)、演员头像(-a)始终落盘。
-    // v4.10.0：开关值改从持久化读取（状态页可一键切换），读不到回退 ARTWORK_LOCAL_CACHE_DEFAULT。
-    const isArtwork = (m[2] === 'p');
-    const doCache = !isArtwork || artworkCacheOn();
     // v4.2.0：javbus 图带同源 Referer + UA 回图（防盗链），其他源不带头。
     // v4.2.1：手动跟随 3xx 重定向——DMM 预览图(jp-N.jpg)常 302 到 pics.dmm.com 实际 CDN，
     //         旧版非 200 就 302 回原 URL 让 SenPlayer 直连（同样拿不到），详情预览图全挂。
     //         改为在 LOON 端跟到最终字节再回传；跨域名时按新 URL 重算 Referer。
     // v4.5.0：无水印封面响应头（APP CDN 解码后的字节可能是 jpeg/png/webp）。
-    // v4.9.0：预览剧照关闭落盘时改发 no-store（SenPlayer 不落盘、每次重新回图）；其余图仍一年 immutable。
     const imgDone = function (bytes, mime) {
-      const headers = doCache
-        ? {
-            'Content-Type': mime || 'image/jpeg',
-            'Cache-Control': 'public, max-age=31536000, immutable',
-            'Expires': new Date(Date.now() + 31536000 * 1000).toUTCString()
-          }
-        : {
-            'Content-Type': mime || 'image/jpeg',
-            'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
-            'Pragma': 'no-cache'
-          };
+      const headers = {
+        'Content-Type': mime || 'image/jpeg',
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'Expires': new Date(Date.now() + 31536000 * 1000).toUTCString()
+      };
       return $done({ response: { status: 200, headers: headers, body: bytes } });
     };
     // v4.5.0：JavDB 源图优先走 APP CDN 拿无水印封面（首字节 XOR 加密），
@@ -2429,8 +2342,7 @@ function handleStatus() {
     statusRow('搜索源', MT_FALLBACK ? (MT_PROVIDER || '服务端默认（跨源优先级）') : (MT_PROVIDER || '指定源未设置')) +
     statusRow('演员头像', MT_ACTOR_AVATAR ? '开启' : '关闭') +
     statusRow('演员名归一', ALIAS_ENABLED ? '开启（自建别名表，JavDB 显示名）' : '关闭') +
-    statusRow('预览剧照落盘', artworkCacheOn() ? '开启（immutable 落盘）' : '关闭（no-store，不落盘）') +
-    statusRow('翻译', !translateEnabled() ? '关闭' : (_deeplDisabled ? '已停用（失败）' : '开启 → ' + backendName() + '（标题/片商/系列/类别/简介正文 → ' + DEEPL_TARGET + '）')) +
+    statusRow('翻译', !translateEnabled() ? '关闭' : (_deeplDisabled ? '已停用（失败）' : '开启 → ' + backendName() + '（标题/片商/系列/导演/演员/类别 → ' + DEEPL_TARGET + '）')) +
     statusRow('影片缓存', nCache + ' 部') +
     statusRow('演员头像缓存', nActor + ' 位演员') +
     statusRow('缓存有效期', '30 天') +
@@ -2438,15 +2350,6 @@ function handleStatus() {
     '<h3>操作</h3><p style="margin-top:8px">' +
     '<a href="' + NEW_BASE + '/clear">🗑️ 清空缓存（强制重新刮削）</a>　·　' +
     '<a href="' + NEW_BASE + '/status">刷新状态</a></p>' +
-    '<p style="margin-top:12px">预览剧照落盘：<b style="color:' + (artworkCacheOn() ? '#2e7d32' : '#c62828') + '">' +
-    (artworkCacheOn() ? '开启（immutable 落盘）' : '关闭（no-store，不落盘）') + '</b>　' +
-    (pluginArtworkArgAvailable()
-      ? '<span style="color:#1565c0">✅ 由插件设置控制：到 LOON 插件设置页切换「预览剧照落盘」开关即可（本页只读）</span>'
-      : (artworkCacheOn()
-          ? '<a href="' + NEW_BASE + '/setartwork?on=0">🔀 关闭（不落盘，省空间）</a>'
-          : '<a href="' + NEW_BASE + '/setartwork?on=1">🔀 开启（落盘）</a>') +
-        '<span style="color:#999">（旧版切换；重新导入 lplugin 后改用插件设置）</span>') +
-    '</p><p style="color:#888;font-size:13px">只作用于详情页预览剧照；海报/封面/演员头像始终落盘。切换后建议清一次 SenPlayer 自身图片缓存再实测。</p>' +
     '<p style="color:#888;font-size:13px">本页由 LOON 在请求阶段直接返回，不会真正访问该网站。</p>' +
     '</body></html>';
   return $done({ response: { status: 200,
@@ -2485,33 +2388,16 @@ function handleClearCache() {
       '<p style="color:#888;font-size:13px">手动匹配的身份映射已保留（不再随缓存清除），已手动匹配的影片不会被清空。</p>' +
       '<p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>' } });
 }
-// v4.10.0：状态页一键切换预览剧照落盘开关，写入持久化后回跳状态页。
-function handleSetArtwork() {
-  const u = String(($request && $request.url) || '');
-  const m = u.match(/[?&]on=([01])/);
-  const on = m && m[1] === '1';
-  $persistentStore.write(on ? '1' : '0', ARTWORK_CACHE_KEY);
-  log('artwork local cache set to ' + (on ? 'ON' : 'OFF'));
-  const body = '<html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=' + NEW_BASE + '/status">' +
-    '<meta name="viewport" content="width=device-width"></head>' +
-    '<body style="font:16px -apple-system;padding:24px"><h2>已' + (on ? '开启' : '关闭') + '预览剧照落盘</h2>' +
-    '<p>正在返回状态页…　<a href="' + NEW_BASE + '/status">点此返回</a></p></body></html>';
-  return $done({ response: { status: 200,
-    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }, body: body } });
-}
 migrateOldCache();
 
-log('v4.12.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.8.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (TRANSLATE_BACKEND === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
                         TRANSLATE_BACKEND === 'deepl' ? 'deepl/' + DEEPL_TARGET : 'OFF') +
     ' | alias=' + (ALIAS_ENABLED ? 'ON' : 'OFF') +
     ' | concurrency=' + MT_CONCURRENCY + ' gap=' + MIN_GAP_MS + '~' + (MIN_GAP_MS + GAP_JITTER_MS) + 'ms' +
-    ' | cache=sharded-v11 | revision=31 | image=immutable-1y | artworkCache=' + (artworkCacheOn() ? 'ON' : 'OFF') +
-    '(' + (pluginArtworkArgAvailable() ? 'plugin' : 'legacy') + ')' +
-    ' | javbusReferer=ON | jdbAppCover=ON | director=' + (SHOW_DIRECTOR ? 'ON' : 'OFF') +
-    ' | transTimeout=' + TRANS_TIMEOUT_MS + 'ms/' + TRANS_BUDGET_MS + 'ms');
+    ' | cache=sharded-v11 | revision=31 | image=immutable-1y | javbusReferer=ON | jdbAppCover=ON | director=' + (SHOW_DIRECTOR ? 'ON' : 'OFF'));
 
 // ============ 顶层分发 ============
 const reqUrl = String(($request && $request.url) || '');
@@ -2524,14 +2410,12 @@ if (reqUrl.indexOf('/api/scrape/v1/match/batch') >= 0) {
 } else if (isManualSearch || isManualMedia) {
   log((isManualSearch ? 'manual search' : 'manual media') + ' HIT | node=' + _hitHost + ' | stage=' + (hasResp ? 'response' : 'request'));
 }
-const _cm = reqUrl.match(/\/javdb-cookie\/(status|clear|setartwork)/);
+const _cm = reqUrl.match(/\/javdb-cookie\/(status|clear)/);
 const ctrlPath = _cm ? _cm[1] : '';
 if (ctrlPath === 'status') {
   handleStatus();
 } else if (ctrlPath === 'clear') {
   handleClearCache();
-} else if (ctrlPath === 'setartwork') {
-  handleSetArtwork();
 } else if (reqUrl.indexOf('image.tmdb.org') >= 0) {
   handleImage();
 } else if (isManualSearch) {
