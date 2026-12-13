@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.8.2 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.8.3 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -34,6 +34,9 @@
 //   v4.8.2：一键重译——翻译失败(_transFail)条目写回缓存持久化，状态页显示「待重译 N 部」并给
 //           「一键重译」按钮，走 /javdb-cookie/retrans 批量重译写回；成功清标记、失败保留待下次。
 //           重译有 60s 看门狗防卡死；翻译关闭时按钮隐藏。lplugin 需重新导入（新增 retrans 规则）。
+//   v4.8.3：一键补翻——重译筛选从「仅 _transFail」放宽到「所有未翻译(!_translated)」条目，
+//           刮削时关翻译(off)的条目也能开翻译后单独补翻；用 collectTranslatable 排除无内容条目。
+//           状态页「待重译」改名「待翻译」、按钮改名「一键补翻」；路径/retrans 不变，不用重新导入 lplugin。
 //   v4.8.1：简介(overview)不再写入片商/系列，只保留「简介：summary」正文（标题/分类不变）。
 //   v3.7.6：标题 = 番号 + 标题 + 分类；SenPlayer 简介弹窗会自拼 [title] 在 overview 前，
 //           故 overview 不放番号+标题，避免重复。
@@ -2341,11 +2344,11 @@ function handleStatus() {
   const idx = storeRead(CACHE_INDEX_KEY) || [];
   const actorIdx = storeRead(ACTOR_INDEX_KEY) || [];
   const nCache = idx.length, nActor = actorIdx.length;
-  // v4.8.2：统计翻译失败待重译条目数
+  // v4.8.3：统计待翻译条目数——所有未翻译且有可翻译内容的条目（含刮削时没开翻译的）
   let nRetrans = 0;
   if (translateEnabled()) idx.forEach(function (code) {
     const m = movieGet(code);
-    if (m && m._transFail && !m._translated) nRetrans++;
+    if (m && !m._translated && collectTranslatable(m).length) nRetrans++;
   });
   const body = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<title>MetaTube 刮削状态</title></head><body style="font:15px -apple-system;padding:20px;line-height:1.7;max-width:680px">' +
@@ -2358,17 +2361,17 @@ function handleStatus() {
     statusRow('演员头像', MT_ACTOR_AVATAR ? '开启' : '关闭') +
     statusRow('演员名归一', ALIAS_ENABLED ? '开启（自建别名表，JavDB 显示名）' : '关闭') +
     statusRow('翻译', !translateEnabled() ? '关闭' : (_deeplDisabled ? '已停用（失败）' : '开启 → ' + backendName() + '（标题/片商/系列/类别/简介正文 → ' + DEEPL_TARGET + '）')) +
-    statusRow('待重译', !translateEnabled() ? '—（翻译关闭）' :
+    statusRow('待翻译', !translateEnabled() ? '—（翻译关闭）' :
       (nRetrans ? '<b style="color:#e65100">' + nRetrans + ' 部</b>' : '无')) +
     statusRow('影片缓存', nCache + ' 部') +
     statusRow('演员头像缓存', nActor + ' 位演员') +
     statusRow('缓存有效期', '30 天') +
     '</tbody></table>' +
     '<h3>操作</h3><p style="margin-top:8px">' +
-    (translateEnabled() ? '<a href="' + NEW_BASE + '/retrans">🔁 一键重译' + (nRetrans ? '（' + nRetrans + ' 部）' : '') + '</a>　·　' : '') +
+    (translateEnabled() ? '<a href="' + NEW_BASE + '/retrans">🔁 一键补翻' + (nRetrans ? '（' + nRetrans + ' 部）' : '') + '</a>　·　' : '') +
     '<a href="' + NEW_BASE + '/clear">🗑️ 清空缓存（强制重新刮削）</a>　·　' +
     '<a href="' + NEW_BASE + '/status">刷新状态</a></p>' +
-    '<p style="color:#888;font-size:13px">一键重译：只对之前翻译失败保留原文的影片重试，成功后写入译文缓存，下次打开即为中文。</p>' +
+    '<p style="color:#888;font-size:13px">一键补翻：把所有未翻译的影片（刮削时关翻译的、翻译失败保留原文的）重新翻译并写入缓存，成功后下次打开即为中文，无需重新刮削。</p>' +
     '<p style="color:#888;font-size:13px">本页由 LOON 在请求阶段直接返回，不会真正访问该网站。</p>' +
     '</body></html>';
   return $done({ response: { status: 200,
@@ -2408,32 +2411,35 @@ function handleClearCache() {
       '<p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>' } });
 }
 // v4.8.2：一键重译——把缓存里翻译失败(_transFail)的条目重新翻译并写回。
-// 只处理「翻译开启且确实失败过」的条目；成功则清标记+固化译文，失败保留标记待下次再点。
+// 处理所有「未翻译」条目（含刮削时关翻译、翻译失败保留原文的）；成功固化译文，失败保留待下次。
 function handleRetranslate() {
   const htmlHead = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
-    '<title>重译结果</title></head><body style="font:15px -apple-system;padding:20px;line-height:1.7;max-width:680px">';
+    '<title>补翻结果</title></head><body style="font:15px -apple-system;padding:20px;line-height:1.7;max-width:680px">';
   const done = function (title, color, msg) {
     return $done({ response: { status: 200,
       headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
       body: htmlHead + '<h2 style="color:' + color + '">' + title + '</h2><p>' + msg + '</p>' +
         '<p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>' } });
   };
-  if (!translateEnabled()) return done('翻译未开启', '#c62828', '请先把脚本配置区的 TRANSLATE_BACKEND 改为 index 或 deepl 后再重译。');
+  if (!translateEnabled()) return done('翻译未开启', '#c62828', '请先把脚本配置区的 TRANSLATE_BACKEND 改为 index 或 deepl 后再补翻。');
   const idx = storeRead(CACHE_INDEX_KEY) || [];
   const metas = {};
   idx.forEach(function (code) {
     const m = movieGet(code);
-    if (m && m._transFail && !m._translated) metas[code] = m;
+    // v4.8.3：筛选放宽到所有「未翻译」条目——不再只认 _transFail。
+    //   刮削时翻译关闭(off)的条目既无 _translated 也无 _transFail，本次一并补翻；
+    //   同时用 collectTranslatable 排除没有可翻译字段的条目，避免统计虚高/空跑。
+    if (m && !m._translated && collectTranslatable(m).length) metas[code] = m;
   });
   const codes = Object.keys(metas);
-  if (!codes.length) return done('没有待重译条目', '#2e7d32', '缓存里没有翻译失败待重译的影片。');
+  if (!codes.length) return done('没有待翻译条目', '#2e7d32', '缓存里没有未翻译的影片（都已翻译或无可翻译内容）。');
   log('retranslate start n=' + codes.length);
   let emitted = false;
   // 看门狗：重译涉及网络，若底层卡住也要给结果页，绝不无限挂起。
   later(function () {
     if (emitted) return;
     emitted = true;
-    done('重译超时', '#e65100', '本次重译超时，可能有条目未翻成功，稍后可再点一次重试。');
+    done('补翻超时', '#e65100', '本次补翻超时，可能有条目未翻成功，稍后可再点一次重试。');
   }, 60000);
   translateMetas(metas, function () {
     if (emitted) return;
@@ -2441,14 +2447,14 @@ function handleRetranslate() {
     const ok = codes.filter(function (c) { return metas[c] && metas[c]._translated; }).length;
     const left = codes.length - ok;
     log('retranslate done ok=' + ok + ' left=' + left);
-    done('重译完成', '#2e7d32', '成功 ' + ok + ' / ' + codes.length + ' 部' +
+    done('补翻完成', '#2e7d32', '成功 ' + ok + ' / ' + codes.length + ' 部' +
       (left ? '（' + left + ' 部仍失败，保留原文，稍后可再点一次）' : '，全部已写入译文缓存。'));
   });
 }
 
 migrateOldCache();
 
-log('v4.8.2 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.8.3 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (TRANSLATE_BACKEND === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
