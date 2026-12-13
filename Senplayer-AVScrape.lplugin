@@ -18,7 +18,7 @@
 #   若抓包无 [AVScrape] 日志：确认已信任 LOON CA，并重新导入本插件一次。
 
 [Argument]
-translate = switch,true,翻译开关（开=自动翻译标题/简介为简体中文，关=保留原文不上传）
+translate = switch,true,tag=[开关] 翻译开关,desc=开=自动翻译标题/简介为简体中文；关=保留原文不上传
 
 [Script]
 http-request ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, requires-body=true, timeout=5, tag=AVScrape-Req, argument=[{translate}]
