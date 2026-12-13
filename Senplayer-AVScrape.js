@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.10.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.11.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -37,6 +37,10 @@
 //   v4.10.0：落盘开关改为状态页一键切换，不再手改 JS。默认值 ARTWORK_LOCAL_CACHE_DEFAULT 可被
 //           $persistentStore(ARTWORK_CACHE_KEY) 覆盖；状态页加开关按钮，走 /javdb-cookie/setartwork?on=1|0
 //           写入并回跳；回图时 artworkCacheOn() 实时读取。lplugin 需重新导入（新增 setartwork 规则）。
+//   v4.11.0：落盘开关正式移入 LOON 插件设置界面（[Argument] switch，参考官方/参考插件写法）。
+//           lplugin 声明 artworkCache=switch，规则 argument=[{artworkCache}] 传入，脚本读 $argument.artworkCache
+//           （Boolean）；优先级 $argument > v4.10.0 持久化 > 默认值。状态页检测到插件开关则只读并提示去插件设置改。
+//           lplugin 必须重新导入（新增 [Argument] 段 + 各规则 argument）。
 //   v3.7.6：标题 = 番号 + 标题 + 分类；SenPlayer 简介弹窗会自拼 [title] 在 overview 前，
 //           故 overview 不放番号+标题，只留 片商：X；系列：X；简介：summary，避免重复。
 //   v3.7.8：summary 含换行时压成单行再拼进 overview（中日文断行直接接上，西文断行补空格，<br> 去掉）。
@@ -167,19 +171,39 @@ const TRANS_CONCURRENCY = 3;          // 同时发出的翻译请求数（避免
 const TRANS_MIN_GAP_MS = 120;         // 相邻翻译请求最小间隔
 const TRANS_TIMEOUT_MS = 30000;       // 单次翻译超时（大模型 30s 更稳）
 const SHOW_DIRECTOR = false;          // v4.7.1：演职人员栏是否显示导演；默认关闭，只显示演员
-// ---- 图片落盘（v4.9.0 开关 / v4.10.0 状态页快捷切换）----
+// ---- 图片落盘（v4.9.0 开关 / v4.10.0 状态页切换 / v4.11.0 插件设置原生开关）----
 // 预览剧照（伪路径 -pN-）是否让 SenPlayer 落盘缓存。
-//   ARTWORK_LOCAL_CACHE_DEFAULT：首次安装、未被状态页改过时的默认值（true=保持现状，immutable 落盘）。
-//   用户可在插件主页的状态页点「关闭/开启预览剧照落盘」一键切换，结果写入 ARTWORK_CACHE_KEY 覆盖默认值。
-//   设为不落盘时回图发 no-store：SenPlayer 不落盘，每次浏览重新走 LOON 回图。
+//   v4.11.0 主入口：LOON 插件设置界面的 [Argument] switch「预览剧照落盘」，脚本读 $argument.artworkCache
+//     （规则里 argument=[{artworkCache}] 传入；lplugin 需重新导入才有该开关）。
+//   ARTWORK_LOCAL_CACHE_DEFAULT：默认值（true=保持现状，immutable 落盘）。
+//   ARTWORK_CACHE_KEY：v4.10.0 状态页切换的持久化值，仅作兼容回退——没重新导入 lplugin、读不到 $argument 时用它。
+// 设为不落盘时回图发 no-store：SenPlayer 不落盘，每次浏览重新走 LOON 回图。
 // 注意：竖版海报、横版封面(-c)、演员头像(-a)不受此开关影响，始终落盘。
 // 落盘与否最终取决于 SenPlayer 图片库是否遵守 Cache-Control；切换后建议清一次图片缓存再实测。
 const ARTWORK_LOCAL_CACHE_DEFAULT = true;
-const ARTWORK_CACHE_KEY = 'avs_artwork_cache_v1';   // '1'=落盘 '0'=不落盘；缺省回退默认值
-// 每次回图/展示状态时实时读取（走持久化，跨脚本执行有效）。读不到时回退默认值。
+const ARTWORK_CACHE_KEY = 'avs_artwork_cache_v1';   // '1'=落盘 '0'=不落盘；兼容 v4.10.0 状态页设置
+// 实时读取：优先插件设置开关($argument)，其次旧持久化值，最后默认值。
 function artworkCacheOn() {
+  try {
+    if (typeof $argument !== 'undefined' && $argument) {
+      const a = $argument.artworkCache;
+      if (a !== undefined && a !== null) {
+        if (typeof a === 'boolean') return a;
+        const s = String(a).toLowerCase();
+        if (s === 'true' || s === '1') return true;
+        if (s === 'false' || s === '0') return false;
+      }
+    }
+  } catch (e) {}
   const v = $persistentStore.read(ARTWORK_CACHE_KEY);
   return (v === null || v === undefined || v === '') ? ARTWORK_LOCAL_CACHE_DEFAULT : (String(v) === '1');
+}
+// v4.11.0：插件设置开关是否可用（lplugin 已重新导入并传了 argument）。
+// 控制页据此决定显示「去插件设置改」还是保留旧的状态页按钮（兼容未重新导入的情况）。
+function pluginArtworkArgAvailable() {
+  try {
+    return (typeof $argument !== 'undefined' && $argument && $argument.artworkCache !== undefined);
+  } catch (e) { return false; }
 }
 // ---- 演员名归一（v3.7.14，自建别名表） ----
 // 同一演员的不同名字（曾用名/日文原名等）统一显示为自建表中的规范名（JavDB 显示名，中文名）。
@@ -2382,10 +2406,14 @@ function handleStatus() {
     '<h3>操作</h3><p style="margin-top:8px">' +
     '<a href="' + NEW_BASE + '/clear">🗑️ 清空缓存（强制重新刮削）</a>　·　' +
     '<a href="' + NEW_BASE + '/status">刷新状态</a></p>' +
-    '<p style="margin-top:12px">预览剧照落盘：' +
-    (artworkCacheOn()
-      ? '<b style="color:#2e7d32">开启</b>　<a href="' + NEW_BASE + '/setartwork?on=0">🔀 关闭（不落盘，省空间）</a>'
-      : '<b style="color:#c62828">关闭</b>　<a href="' + NEW_BASE + '/setartwork?on=1">🔀 开启（落盘）</a>') +
+    '<p style="margin-top:12px">预览剧照落盘：<b style="color:' + (artworkCacheOn() ? '#2e7d32' : '#c62828') + '">' +
+    (artworkCacheOn() ? '开启（immutable 落盘）' : '关闭（no-store，不落盘）') + '</b>　' +
+    (pluginArtworkArgAvailable()
+      ? '<span style="color:#1565c0">✅ 由插件设置控制：到 LOON 插件设置页切换「预览剧照落盘」开关即可（本页只读）</span>'
+      : (artworkCacheOn()
+          ? '<a href="' + NEW_BASE + '/setartwork?on=0">🔀 关闭（不落盘，省空间）</a>'
+          : '<a href="' + NEW_BASE + '/setartwork?on=1">🔀 开启（落盘）</a>') +
+        '<span style="color:#999">（旧版切换；重新导入 lplugin 后改用插件设置）</span>') +
     '</p><p style="color:#888;font-size:13px">只作用于详情页预览剧照；海报/封面/演员头像始终落盘。切换后建议清一次 SenPlayer 自身图片缓存再实测。</p>' +
     '<p style="color:#888;font-size:13px">本页由 LOON 在请求阶段直接返回，不会真正访问该网站。</p>' +
     '</body></html>';
@@ -2441,7 +2469,7 @@ function handleSetArtwork() {
 }
 migrateOldCache();
 
-log('v4.10.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.11.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (TRANSLATE_BACKEND === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
@@ -2449,6 +2477,7 @@ log('v4.10.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + '
     ' | alias=' + (ALIAS_ENABLED ? 'ON' : 'OFF') +
     ' | concurrency=' + MT_CONCURRENCY + ' gap=' + MIN_GAP_MS + '~' + (MIN_GAP_MS + GAP_JITTER_MS) + 'ms' +
     ' | cache=sharded-v11 | revision=31 | image=immutable-1y | artworkCache=' + (artworkCacheOn() ? 'ON' : 'OFF') +
+    '(' + (pluginArtworkArgAvailable() ? 'plugin' : 'legacy') + ')' +
     ' | javbusReferer=ON | jdbAppCover=ON | director=' + (SHOW_DIRECTOR ? 'ON' : 'OFF'));
 
 // ============ 顶层分发 ============
