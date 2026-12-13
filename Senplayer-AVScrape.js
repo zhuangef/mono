@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.8.3 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.8.4 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -37,6 +37,9 @@
 //   v4.8.3：一键补翻——重译筛选从「仅 _transFail」放宽到「所有未翻译(!_translated)」条目，
 //           刮削时关翻译(off)的条目也能开翻译后单独补翻；用 collectTranslatable 排除无内容条目。
 //           状态页「待重译」改名「待翻译」、按钮改名「一键补翻」；路径/retrans 不变，不用重新导入 lplugin。
+//   v4.8.4：翻译开关移入 LOON 插件设置页原生 [Argument] switch（translate，默认 true=开启）。
+//           脚本读 $argument.translate 经 activeTranslateBackend() 统一：关→off、开→用代码常量后端、
+//           未传参(未重导 lplugin)→回退常量。启动日志 translate=...(plugin/legacy)。lplugin 需重新导入（新增 [Argument] + 各规则 argument）。
 //   v4.8.1：简介(overview)不再写入片商/系列，只保留「简介：summary」正文（标题/分类不变）。
 //   v3.7.6：标题 = 番号 + 标题 + 分类；SenPlayer 简介弹窗会自拼 [title] 在 overview 前，
 //           故 overview 不放番号+标题，避免重复。
@@ -153,7 +156,29 @@ const GAP_JITTER_MS = 150;
 //   免费公网、免 key、OpenAI 兼容；35B-A3B 旗舰，覆盖 150 语种含日语。
 //   端点 chat/completions；用「N| 逐行锚定」提示词一次翻多条并精确对齐。
 //   注意：这是公网第三方服务，开启后会把公开元数据(番号/片商/演员等)上传。
-const TRANSLATE_BACKEND = 'index';    // 'index' | 'deepl' | 'off'
+const TRANSLATE_BACKEND = 'index';    // 'index' | 'deepl' | 'off'（代码默认/兜底后端）
+// v4.8.4：翻译开关可在 LOON 插件设置页用原生 [Argument] switch 控制（translate，默认 true=开启）。
+//   为避免「二态开关」与「三态常量」冲突，统一走 activeTranslateBackend()：
+//   - 插件开关关(false) → 强制 off（零上传、保留原文）
+//   - 插件开关开(true)  → 用代码常量 TRANSLATE_BACKEND 选后端（默认 index）
+//   - 未传该参数（未重导 lplugin / 老环境）→ 回退代码常量（保持默认开启现状）
+//   这样普通用户不用改 JS，在插件界面即可一键开关翻译；脚本常量仍是高级兜底与后端选择。
+function pluginTranslateArgAvailable() {
+  try { return typeof $argument !== 'undefined' && $argument && typeof $argument.translate !== 'undefined'; }
+  catch (e) { return false; }
+}
+function activeTranslateBackend() {
+  try {
+    if (typeof $argument !== 'undefined' && $argument && typeof $argument.translate !== 'undefined') {
+      const a = $argument.translate;
+      let on;
+      if (typeof a === 'boolean') on = a;
+      else on = /^(1|true|yes|on)$/i.test(String(a).trim()); // 兼容字符串 1/true/yes/on
+      if (!on) return 'off';                       // 开关关 → 强制关闭
+    }
+  } catch (e) {}
+  return TRANSLATE_BACKEND;                        // 开关开/未传参 → 用代码常量
+}
 const INDEX_API = 'https://index-translate.bilibili.com/v1/chat/completions';
 const INDEX_MODEL = 'Index-Translate-35B-A3B';
 const INDEX_TARGET = '简体中文';       // 目标语言（写在提示词里）
@@ -250,17 +275,19 @@ function pickStrings(arr) {
   return out;
 }
 
-// ============ 翻译统一层（v4.6.0） ============
-// 是否启用翻译：'off' 关闭；其余后端启用。旧变量 DEEPL_ENABLED 不再单独存在，统一走这里。
-function translateEnabled() { return TRANSLATE_BACKEND === 'index' || TRANSLATE_BACKEND === 'deepl'; }
+// ============ 翻译统一层（v4.6.0 / v4.8.4 支持插件开关） ============
+// 是否启用翻译：受 activeTranslateBackend() 决定（插件开关 + 代码常量）。
+function translateEnabled() { const b = activeTranslateBackend(); return b === 'index' || b === 'deepl'; }
 function backendName() {
-  return TRANSLATE_BACKEND === 'index' ? 'B站Index-Translate' :
-         TRANSLATE_BACKEND === 'deepl' ? 'DeepL' : '关闭';
+  const b = activeTranslateBackend();
+  return b === 'index' ? 'B站Index-Translate' :
+         b === 'deepl' ? 'DeepL' : '关闭';
 }
 // 统一入口：按后端分发；失败统一返回 null（调用方保留原文）。
 function translateTexts(texts, cb) {
-  if (TRANSLATE_BACKEND === 'index') return indexTranslate(texts, cb);
-  if (TRANSLATE_BACKEND === 'deepl') return deeplTranslate(texts, cb);
+  const b = activeTranslateBackend();
+  if (b === 'index') return indexTranslate(texts, cb);
+  if (b === 'deepl') return deeplTranslate(texts, cb);
   return cb(null);
 }
 
@@ -460,7 +487,7 @@ function applyTranslated(meta, list, outs) {
 // 批量翻译 metas（含缓存命中与本次新刮的），按批次切块、TRANS_CONCURRENCY 并发。
 function translateMetas(metas, cb) {
   if (!translateEnabled() || _deeplDisabled) return cb();
-  const batchSize = TRANSLATE_BACKEND === 'deepl' ? DEEPL_BATCH : INDEX_BATCH;
+  const batchSize = activeTranslateBackend() === 'deepl' ? DEEPL_BATCH : INDEX_BATCH;
   const codes = Object.keys(metas).filter(function (c) {
     const m = metas[c];
     // v4.8.0：只跳过已固化译文的条目（_translated）。旧缓存虽带 _i18n 但主字段仍是
@@ -2360,7 +2387,8 @@ function handleStatus() {
     statusRow('搜索源', MT_FALLBACK ? (MT_PROVIDER || '服务端默认（跨源优先级）') : (MT_PROVIDER || '指定源未设置')) +
     statusRow('演员头像', MT_ACTOR_AVATAR ? '开启' : '关闭') +
     statusRow('演员名归一', ALIAS_ENABLED ? '开启（自建别名表，JavDB 显示名）' : '关闭') +
-    statusRow('翻译', !translateEnabled() ? '关闭' : (_deeplDisabled ? '已停用（失败）' : '开启 → ' + backendName() + '（标题/片商/系列/类别/简介正文 → ' + DEEPL_TARGET + '）')) +
+    statusRow('翻译', (!translateEnabled() ? '关闭' : _deeplDisabled ? '已停用（失败）' : '开启 → ' + backendName() + '（标题/片商/系列/类别/简介正文 → ' + DEEPL_TARGET + '）') +
+      '　<span style="color:#888;font-size:12px">（' + (pluginTranslateArgAvailable() ? '插件设置开关' : '代码常量') + '）</span>') +
     statusRow('待翻译', !translateEnabled() ? '—（翻译关闭）' :
       (nRetrans ? '<b style="color:#e65100">' + nRetrans + ' 部</b>' : '无')) +
     statusRow('影片缓存', nCache + ' 部') +
@@ -2371,7 +2399,7 @@ function handleStatus() {
     (translateEnabled() ? '<a href="' + NEW_BASE + '/retrans">🔁 一键补翻' + (nRetrans ? '（' + nRetrans + ' 部）' : '') + '</a>　·　' : '') +
     '<a href="' + NEW_BASE + '/clear">🗑️ 清空缓存（强制重新刮削）</a>　·　' +
     '<a href="' + NEW_BASE + '/status">刷新状态</a></p>' +
-    '<p style="color:#888;font-size:13px">一键补翻：把所有未翻译的影片（刮削时关翻译的、翻译失败保留原文的）重新翻译并写入缓存，成功后下次打开即为中文，无需重新刮削。</p>' +
+    (translateEnabled() ? '<p style="color:#888;font-size:13px">一键补翻：把所有未翻译的影片（刮削时关翻译的、翻译失败保留原文的）重新翻译并写入缓存，成功后下次打开即为中文，无需重新刮削。</p>' : '') +
     '<p style="color:#888;font-size:13px">本页由 LOON 在请求阶段直接返回，不会真正访问该网站。</p>' +
     '</body></html>';
   return $done({ response: { status: 200,
@@ -2421,7 +2449,7 @@ function handleRetranslate() {
       body: htmlHead + '<h2 style="color:' + color + '">' + title + '</h2><p>' + msg + '</p>' +
         '<p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>' } });
   };
-  if (!translateEnabled()) return done('翻译未开启', '#c62828', '请先把脚本配置区的 TRANSLATE_BACKEND 改为 index 或 deepl 后再补翻。');
+  if (!translateEnabled()) return done('翻译未开启', '#c62828', '请先在 LOON 插件设置页打开「翻译」开关（或把脚本 TRANSLATE_BACKEND 改为 index/deepl）后再补翻。');
   const idx = storeRead(CACHE_INDEX_KEY) || [];
   const metas = {};
   idx.forEach(function (code) {
@@ -2454,11 +2482,12 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.8.3 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.8.4 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
-    ' | translate=' + (TRANSLATE_BACKEND === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
-                        TRANSLATE_BACKEND === 'deepl' ? 'deepl/' + DEEPL_TARGET : 'OFF') +
+    ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
+                        activeTranslateBackend() === 'deepl' ? 'deepl/' + DEEPL_TARGET : 'OFF') +
+                      '(' + (pluginTranslateArgAvailable() ? 'plugin' : 'legacy') + ')' +
     ' | alias=' + (ALIAS_ENABLED ? 'ON' : 'OFF') +
     ' | concurrency=' + MT_CONCURRENCY + ' gap=' + MIN_GAP_MS + '~' + (MIN_GAP_MS + GAP_JITTER_MS) + 'ms' +
     ' | cache=sharded-v11 | revision=31 | image=immutable-1y | javbusReferer=ON | jdbAppCover=ON | director=' + (SHOW_DIRECTOR ? 'ON' : 'OFF'));
