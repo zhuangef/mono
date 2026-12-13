@@ -1,7 +1,22 @@
-# Senplayer-AVScrape v4.8.4 — MetaTube 源 + JavDB 兜底（B站免费翻译默认开启）
+# Senplayer-AVScrape v4.8.5 — MetaTube 源 + JavDB 兜底（B站免费翻译默认开启）
 
-> **部署方式**：**v4.8.4 必须重新导入 lplugin**（新增 `[Argument]` 翻译开关段，且各规则加了 `argument=[{translate}]`）——删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次，再覆盖 js。不重新导入则插件设置页不会出现翻译开关，脚本回退到代码常量（默认开启）。
+> **部署方式**：**v4.8.5 必须重新导入 lplugin**（`[Argument]` 新增 `artworkCache` 落盘开关，且各规则的 `argument` 从 `[{translate}]` 追加成 `[{translate},{artworkCache}]`）——删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次，再覆盖 js。不重新导入则插件设置页不会出现「预览剧照落盘」开关，脚本回退到默认值（默认落盘，保持现状）。
 > ⚠️ 历史上 v3.8.0 起就必须重新导入 lplugin（新增了 3 条手动匹配规则，仅覆盖 js 不生效）。
+
+## v4.8.5：预览剧照落盘开关移入 LOON 插件设置页（原生 switch，默认开启）
+
+和翻译开关一样，艺术图/预览剧照是否落盘现在也是一个 **LOON 插件设置页的原生开关**，默认打开，不用改 JS：
+
+1. **重新导入 lplugin** 后，打开本插件的**设置页**，会出现两个开关：「**翻译开关**」和「**预览剧照落盘**」（都默认开启）。
+2. **预览剧照落盘**：
+   - **开启（默认）**：详情页预览剧照（伪路径 `-pN-`）回图带 `immutable` 长期缓存头，SenPlayer 落盘到本地，之后浏览不再走 LOON。
+   - **关闭**：预览剧照回图改发 `no-store`，**SenPlayer 不落盘**，每次浏览重新走 LOON 回图，省本地存储空间。
+   - **只影响详情页预览剧照**。竖版海报（posterThumb）、横版封面（`cover`，伪路径 `-c`）、演员头像（伪路径 `-a`）**始终落盘，不受此开关影响**。
+   - 切换**即时生效**（下一次回图即按新值走）；建议切换后清一次 SenPlayer 自身图片缓存再实测。
+3. 脚本经健壮的 `pluginArg()` 读取 `$argument`（兼容 LOON 把参数传成**具名对象**、**数组** `[translate,artworkCache]`、逗号串或单标量），因此同时有两个开关也不会串位或让翻译开关失效。优先级：**插件开关 > 默认值 `true`**；未传该参数（未重导 lplugin）回退默认值 `true`（保持默认落盘现状）。
+4. 启动日志 `artworkCache=…(plugin/legacy)`、状态页「预览剧照落盘」行，都能看到当前开关值和来源。
+
+> 落盘与否最终仍取决于 SenPlayer 图片库是否遵守 `Cache-Control`；本开关只是让 LOON 回图时给出对应头。
 
 ## v4.8.4：翻译开关移入 LOON 插件设置页（原生 switch，默认开启）
 
