@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.8.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -31,6 +31,9 @@
 //   v4.7.1：演职人员栏默认不再显示导演（SHOW_DIRECTOR=false），只列演员；改 true 可恢复。
 //   v4.8.0：缓存只保留译文——译文固化到 meta 主字段、删除 _i18n、标记 _translated；
 //           旧缓存带 _i18n 者下次刮削自动重译并迁移；off 时不迁移、已固化条目仍显示译文。
+//   v4.9.0：新增图片落盘开关 ARTWORK_LOCAL_CACHE（默认 true=保持现状）。仅预览剧照(-pN-)
+//           受控：关掉后回图改发 no-store，SenPlayer 不落盘、每次浏览重新回图，省本地空间；
+//           竖版海报、横版封面(-c)、演员头像(-a)不受影响，始终 immutable 落盘。
 //   v3.7.6：标题 = 番号 + 标题 + 分类；SenPlayer 简介弹窗会自拼 [title] 在 overview 前，
 //           故 overview 不放番号+标题，只留 片商：X；系列：X；简介：summary，避免重复。
 //   v3.7.8：summary 含换行时压成单行再拼进 overview（中日文断行直接接上，西文断行补空格，<br> 去掉）。
@@ -161,6 +164,12 @@ const TRANS_CONCURRENCY = 3;          // 同时发出的翻译请求数（避免
 const TRANS_MIN_GAP_MS = 120;         // 相邻翻译请求最小间隔
 const TRANS_TIMEOUT_MS = 30000;       // 单次翻译超时（大模型 30s 更稳）
 const SHOW_DIRECTOR = false;          // v4.7.1：演职人员栏是否显示导演；默认关闭，只显示演员
+// ---- 图片落盘（v4.9.0）----
+// 预览剧照（伪路径 -pN-）是否让 SenPlayer 落盘缓存。默认 true，保持现状（回图带一年 immutable 头）。
+// 设为 false 后，预览剧照回图改发 no-store：SenPlayer 不落盘，每次浏览该片都重新走 LOON 回图。
+// 注意：竖版海报、横版封面(-c)、演员头像(-a)不受此开关影响，始终落盘。
+// 落盘与否最终取决于 SenPlayer 图片库是否遵守 Cache-Control；改此项后建议清一次图片缓存实测。
+const ARTWORK_LOCAL_CACHE = true;
 // ---- 演员名归一（v3.7.14，自建别名表） ----
 // 同一演员的不同名字（曾用名/日文原名等）统一显示为自建表中的规范名（JavDB 显示名，中文名）。
 // 别名表 actor-aliases.txt 与插件同仓库（JavDB 有码+无码演员列表批量提取，一行一个演员、
@@ -2106,17 +2115,28 @@ function handleImage() {
     // 保留 cover 作为海报取图失败时的常规 fallback（302 前再试一次另一张图）。
     let fallback = isPoster && hit && hit.meta && hit.meta.cover && hit.meta.cover !== cover ? hit.meta.cover : null;
     log('image serve ' + code + (m[2] === 'a' ? ' actor' : ''));
+    // v4.9.0：仅「预览剧照」(-pN-)受 ARTWORK_LOCAL_CACHE 控制是否落盘；
+    // 竖版海报、横版封面(-c)、演员头像(-a)始终落盘。m[2]==='p' 即预览剧照。
+    const isArtwork = (m[2] === 'p');
+    const doCache = !isArtwork || ARTWORK_LOCAL_CACHE;
     // v4.2.0：javbus 图带同源 Referer + UA 回图（防盗链），其他源不带头。
     // v4.2.1：手动跟随 3xx 重定向——DMM 预览图(jp-N.jpg)常 302 到 pics.dmm.com 实际 CDN，
     //         旧版非 200 就 302 回原 URL 让 SenPlayer 直连（同样拿不到），详情预览图全挂。
     //         改为在 LOON 端跟到最终字节再回传；跨域名时按新 URL 重算 Referer。
     // v4.5.0：无水印封面响应头（APP CDN 解码后的字节可能是 jpeg/png/webp）。
+    // v4.9.0：预览剧照关闭落盘时改发 no-store（SenPlayer 不落盘、每次重新回图）；其余图仍一年 immutable。
     const imgDone = function (bytes, mime) {
-      const headers = {
-        'Content-Type': mime || 'image/jpeg',
-        'Cache-Control': 'public, max-age=31536000, immutable',
-        'Expires': new Date(Date.now() + 31536000 * 1000).toUTCString()
-      };
+      const headers = doCache
+        ? {
+            'Content-Type': mime || 'image/jpeg',
+            'Cache-Control': 'public, max-age=31536000, immutable',
+            'Expires': new Date(Date.now() + 31536000 * 1000).toUTCString()
+          }
+        : {
+            'Content-Type': mime || 'image/jpeg',
+            'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+            'Pragma': 'no-cache'
+          };
       return $done({ response: { status: 200, headers: headers, body: bytes } });
     };
     // v4.5.0：JavDB 源图优先走 APP CDN 拿无水印封面（首字节 XOR 加密），
@@ -2342,7 +2362,8 @@ function handleStatus() {
     statusRow('搜索源', MT_FALLBACK ? (MT_PROVIDER || '服务端默认（跨源优先级）') : (MT_PROVIDER || '指定源未设置')) +
     statusRow('演员头像', MT_ACTOR_AVATAR ? '开启' : '关闭') +
     statusRow('演员名归一', ALIAS_ENABLED ? '开启（自建别名表，JavDB 显示名）' : '关闭') +
-    statusRow('翻译', !translateEnabled() ? '关闭' : (_deeplDisabled ? '已停用（失败）' : '开启 → ' + backendName() + '（标题/片商/系列/导演/演员/类别 → ' + DEEPL_TARGET + '）')) +
+    statusRow('预览剧照落盘', ARTWORK_LOCAL_CACHE ? '开启（immutable 落盘）' : '关闭（no-store，不落盘）') +
+    statusRow('翻译', !translateEnabled() ? '关闭' : (_deeplDisabled ? '已停用（失败）' : '开启 → ' + backendName() + '（标题/片商/系列/类别/简介正文 → ' + DEEPL_TARGET + '）')) +
     statusRow('影片缓存', nCache + ' 部') +
     statusRow('演员头像缓存', nActor + ' 位演员') +
     statusRow('缓存有效期', '30 天') +
@@ -2390,14 +2411,15 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.8.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (TRANSLATE_BACKEND === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
                         TRANSLATE_BACKEND === 'deepl' ? 'deepl/' + DEEPL_TARGET : 'OFF') +
     ' | alias=' + (ALIAS_ENABLED ? 'ON' : 'OFF') +
     ' | concurrency=' + MT_CONCURRENCY + ' gap=' + MIN_GAP_MS + '~' + (MIN_GAP_MS + GAP_JITTER_MS) + 'ms' +
-    ' | cache=sharded-v11 | revision=31 | image=immutable-1y | javbusReferer=ON | jdbAppCover=ON | director=' + (SHOW_DIRECTOR ? 'ON' : 'OFF'));
+    ' | cache=sharded-v11 | revision=31 | image=immutable-1y | artworkCache=' + (ARTWORK_LOCAL_CACHE ? 'ON' : 'OFF') +
+    ' | javbusReferer=ON | jdbAppCover=ON | director=' + (SHOW_DIRECTOR ? 'ON' : 'OFF'));
 
 // ============ 顶层分发 ============
 const reqUrl = String(($request && $request.url) || '');
