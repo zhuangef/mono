@@ -160,7 +160,7 @@ const GAP_JITTER_MS = 150;
 //   免费公网、免 key、OpenAI 兼容；35B-A3B 旗舰，覆盖 150 语种含日语。
 //   端点 chat/completions；用「N| 逐行锚定」提示词一次翻多条并精确对齐。
 //   注意：这是公网第三方服务，开启后会把公开元数据(番号/片商/演员等)上传。
-const TRANSLATE_BACKEND = 'index';    // 'index' | 'deepl' | 'off'
+const TRANSLATE_BACKEND = 'off';    // 'index' | 'deepl' | 'off'
 const INDEX_API = 'https://index-translate.bilibili.com/v1/chat/completions';
 const INDEX_MODEL = 'Index-Translate-35B-A3B';
 const INDEX_TARGET = '简体中文';       // 目标语言（写在提示词里）
