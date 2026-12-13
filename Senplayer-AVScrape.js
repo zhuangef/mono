@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.7.1 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.8.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -29,6 +29,8 @@
 //           新增 summary 简介正文翻译（先压成单行避免破坏 N| 锚点；送翻与显示共用 flattenSummary）。
 //           演员栏/导演栏仍按历史设计保留原名；标题/片商/系列/分类/简介正文走译文。
 //   v4.7.1：演职人员栏默认不再显示导演（SHOW_DIRECTOR=false），只列演员；改 true 可恢复。
+//   v4.8.0：缓存只保留译文——译文固化到 meta 主字段、删除 _i18n、标记 _translated；
+//           旧缓存带 _i18n 者下次刮削自动重译并迁移；off 时不迁移、已固化条目仍显示译文。
 //   v3.7.6：标题 = 番号 + 标题 + 分类；SenPlayer 简介弹窗会自拼 [title] 在 overview 前，
 //           故 overview 不放番号+标题，只留 片商：X；系列：X；简介：summary，避免重复。
 //   v3.7.8：summary 含换行时压成单行再拼进 overview（中日文断行直接接上，西文断行补空格，<br> 去掉）。
@@ -136,9 +138,10 @@ const MIN_GAP_MS = 150;
 const GAP_JITTER_MS = 150;
 // ---- 翻译（v3.7 DeepL / v4.6.0 新增 B站 Index-Translate 免费 API） ----
 // TRANSLATE_BACKEND：'index'=B站免费API(默认) / 'deepl'=DeepL / 'off'=关闭。
-//   'off' 时不向任何第三方上传文本，标题/简介/类别保留日文原文，且忽略旧缓存译文。
-// - 把 MetaTube 返回的日文 标题 / 片商·系列·导演·演员 / 类别标签 翻成简体中文。
-// - 译文按番号分片缓存（meta._i18n），同一部片只翻译一次；失败保留原文，不阻断刮削。
+//   'off' 时不向任何第三方上传文本；未翻译过的条目保留原文。
+// - 把 MetaTube 返回的日文 标题 / 片商·系列 / 类别标签 / 简介正文 翻成简体中文（演员/导演名保留原名）。
+// - v4.8.0：译文直接固化到 meta 主字段，缓存只保留译文（不再原文+译文双份）；同一部片只翻一次，
+//   失败保留原文不阻断。旧缓存带 _i18n 者下次刮削自动迁移为只留译文。
 // B站 Index-Translate（https://github.com/bilibili/Index-Translate）：
 //   免费公网、免 key、OpenAI 兼容；35B-A3B 旗舰，覆盖 150 语种含日语。
 //   端点 chat/completions；用「N| 逐行锚定」提示词一次翻多条并精确对齐。
@@ -427,20 +430,24 @@ function collectTranslatable(meta) {
   (meta.categories || []).forEach(function (g, i) { add('categories', i, g); });
   return out;
 }
-// 把译文写回 meta._i18n[DEEPL_TARGET]；未返回的项保留原文。
+// v4.8.0：译文直接固化到 meta 主字段（缓存只保留译文，不再另存原文+译文两份）。
+//   - 写回后删除 _i18n，并标记 _translated=1，避免缓存命中时被重复翻译。
+//   - 未返回/为空的项保留原值（原文），不丢数据。
+//   - 演员/导演名从不翻译，主字段本就是原名，不受影响。
 function applyTranslated(meta, list, outs) {
-  const f = {
-    title: meta.title, studio: meta.studio, series: meta.series,
-    summary: flattenSummary(meta.summary), categories: (meta.categories || []).slice()
-  };
   list.forEach(function (x, i) {
     const t = String(outs[i] == null ? '' : outs[i]).trim() || x.text;
-    if (x.key === 'actors') f.actors[x.idx] = t;
-    else if (x.key === 'categories') f.categories[x.idx] = t;
-    else f[x.key] = t;
+    if (x.key === 'categories') {
+      if (!Array.isArray(meta.categories)) meta.categories = [];
+      meta.categories[x.idx] = t;
+    } else if (x.key === 'actors') {
+      // 兼容旧调用（现已不收集 actors）：演员名保持原名，不写入译文。
+    } else {
+      meta[x.key] = t; // title / studio / series / summary
+    }
   });
-  if (!meta._i18n) meta._i18n = {};
-  meta._i18n[DEEPL_TARGET] = f;
+  if (meta._i18n) delete meta._i18n;
+  meta._translated = 1;
 }
 // 批量翻译 metas（含缓存命中与本次新刮的），按批次切块、TRANS_CONCURRENCY 并发。
 function translateMetas(metas, cb) {
@@ -448,7 +455,9 @@ function translateMetas(metas, cb) {
   const batchSize = TRANSLATE_BACKEND === 'deepl' ? DEEPL_BATCH : INDEX_BATCH;
   const codes = Object.keys(metas).filter(function (c) {
     const m = metas[c];
-    return m && !(m._i18n && m._i18n[DEEPL_TARGET]);
+    // v4.8.0：只跳过已固化译文的条目（_translated）。旧缓存虽带 _i18n 但主字段仍是
+    //   原文，需重新翻译一次把译文固化到主字段并删除 _i18n（顺带补上 summary 译文）。
+    return m && !m._translated;
   });
   if (!codes.length) return cb();
   const entries = [];
@@ -1238,13 +1247,16 @@ function buildEntity(meta, item, forceCode, forceId) {
     voteAverage = meta.rating <= 5 ? Math.round(meta.rating * 20) / 10 : meta.rating;
     ratings.push({ source: 'metatube', label: (meta.source || 'MetaTube'), value: voteAverage, score: Math.round(voteAverage * 10), votes: meta.ratingCount || 0, scale: 10 });
   }
-  // v3.7：优先用译文（meta._i18n[<target>]），未翻译/失败时回退原文。
-  // v3.7.3/v4.6.0：翻译关闭时忽略旧缓存里的译文，始终用日文原文（不显示、也不上传）。
-  const tr = translateEnabled() ? ((meta._i18n && meta._i18n[DEEPL_TARGET]) || null) : null;
+  // v4.8.0：译文已在 translateMetas 固化到 meta 主字段，缓存只保留译文，不再读 _i18n。
+  //   - 翻译开启且已翻译：主字段就是译文；翻译失败/open 关闭时主字段是原文或已固化译文。
+  //   - 兼容存量旧缓存：若仍带 _i18n 且未固化，则优先取其中的译文（下次刮削会自动迁移）。
+  const tr = (!meta._translated && translateEnabled() && meta._i18n && meta._i18n[DEEPL_TARGET]) || null;
   const tv = function (key, idx, fallback) {
-    if (!tr) return fallback;
-    if (idx == null) return (tr[key] != null && tr[key] !== '') ? tr[key] : fallback;
-    return (tr[key] && tr[key][idx]) ? tr[key][idx] : fallback;
+    if (tr) {
+      if (idx == null) return (tr[key] != null && tr[key] !== '') ? tr[key] : fallback;
+      if (tr[key] && tr[key][idx]) return tr[key][idx];
+    }
+    return fallback; // 已固化时主字段本身即译文；未翻译时为原文
   };
   const translatedTitle = tv('title', null, meta.title) || meta.code;
   const studio = tv('studio', null, meta.studio);
@@ -2378,7 +2390,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.7.1 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.8.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (TRANSLATE_BACKEND === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
