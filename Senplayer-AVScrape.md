@@ -1,7 +1,23 @@
-# Senplayer-AVScrape v4.8.0 — MetaTube 源 + JavDB 兜底（B站免费翻译默认开启）
+# Senplayer-AVScrape v4.9.0 — MetaTube 源 + JavDB 兜底（B站免费翻译默认开启）
 
-> **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v4.8.0 只改 js 内翻译缓存逻辑，未改 lplugin 规则，直接覆盖 js 即可生效。
+> **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v4.9.0 只改 js 内图片落盘逻辑，未改 lplugin 规则，直接覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
+
+## v4.9.0：预览剧照落盘开关（ARTWORK_LOCAL_CACHE）
+
+新增开关 `ARTWORK_LOCAL_CACHE`（脚本配置区，默认 `true`），**只控制预览剧照**（伪路径 `-pN-`，即详情页那组横版剧照/预览图）是否让 SenPlayer 落盘缓存：
+
+| 值 | 预览剧照回图响应头 | 效果 |
+|---|---|---|
+| `true`（默认） | `Cache-Control: public, max-age=31536000, immutable` + `Expires` 一年 | 保持现状：SenPlayer 落盘，浏览不再请求 LOON |
+| `false` | `Cache-Control: no-store, no-cache, must-revalidate, max-age=0` + `Pragma: no-cache`（无 `Expires`） | 不落盘：每次浏览该片都重新走 LOON 回图，省本地空间 |
+
+**不受影响、始终 immutable 落盘的图**：竖版海报（poster）、横版封面（`-c`）、演员头像（`-a`）。开关只作用于 `-pN-` 预览剧照一类。
+
+- 关掉落盘后，预览剧照流会持续占用 LOON 回图请求（每次打开详情都重新取图），本地空间与请求量二选一，按需设置。
+- 落盘与否最终取决于 SenPlayer 图片库是否遵守 `Cache-Control`；改开关后建议清一次 SenPlayer 自身图片缓存再实测。
+
+> 生效说明：回图响应头在 SenPlayer 请求图片时实时生成，**无需重新刮削**。但已经落盘的旧预览剧照不会自动删除——想让 `false` 完全生效，需在 SenPlayer 端清掉已缓存的图片；新请求到的剧照即按新头处理。状态页新增「预览剧照落盘」一行显示当前值。
 
 ## v4.8.0：内部缓存只保留译文（不再原文 + 译文双份）
 
