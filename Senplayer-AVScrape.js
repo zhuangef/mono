@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.8.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.8.1 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -31,8 +31,9 @@
 //   v4.7.1：演职人员栏默认不再显示导演（SHOW_DIRECTOR=false），只列演员；改 true 可恢复。
 //   v4.8.0：缓存只保留译文——译文固化到 meta 主字段、删除 _i18n、标记 _translated；
 //           旧缓存带 _i18n 者下次刮削自动重译并迁移；off 时不迁移、已固化条目仍显示译文。
+//   v4.8.1：简介(overview)不再写入片商/系列，只保留「简介：summary」正文（标题/分类不变）。
 //   v3.7.6：标题 = 番号 + 标题 + 分类；SenPlayer 简介弹窗会自拼 [title] 在 overview 前，
-//           故 overview 不放番号+标题，只留 片商：X；系列：X；简介：summary，避免重复。
+//           故 overview 不放番号+标题，避免重复。
 //   v3.7.8：summary 含换行时压成单行再拼进 overview（中日文断行直接接上，西文断行补空格，<br> 去掉）。
 //   v3.7.14：演员名归一走自建别名表 actor-aliases.txt（JavDB 有码+无码演员列表提取，规范名=JavDB 显示名）；
 //           未覆盖/歧义名保持原名，结果按演员逐个缓存，拉取失败保持原名、不阻断刮削。
@@ -146,7 +147,7 @@ const GAP_JITTER_MS = 150;
 //   免费公网、免 key、OpenAI 兼容；35B-A3B 旗舰，覆盖 150 语种含日语。
 //   端点 chat/completions；用「N| 逐行锚定」提示词一次翻多条并精确对齐。
 //   注意：这是公网第三方服务，开启后会把公开元数据(番号/片商/演员等)上传。
-const TRANSLATE_BACKEND = 'off';    // 'index' | 'deepl' | 'off'
+const TRANSLATE_BACKEND = 'index';    // 'index' | 'deepl' | 'off'
 const INDEX_API = 'https://index-translate.bilibili.com/v1/chat/completions';
 const INDEX_MODEL = 'Index-Translate-35B-A3B';
 const INDEX_TARGET = '简体中文';       // 目标语言（写在提示词里）
@@ -1274,10 +1275,9 @@ function buildEntity(meta, item, forceCode, forceId) {
   }
   const codeTitle = meta.code ? (bareTitle ? meta.code + ' ' + bareTitle : meta.code) : bareTitle;
   // v3.7.6：SenPlayer 简介弹窗会把 title 以 [title] 形式拼在 overview 前（实测确认，与 originalTitle 无关），
-  // 故 overview 不再放番号+标题，只留片商/系列/简介：summary，否则番号标题会在弹窗里出现两遍。
+  // 故 overview 不再放番号+标题，否则番号标题会在弹窗里出现两遍。
+  // v4.8.1：按需求去掉片商/系列——overview 只保留简介正文（简介：summary），不再写 片商：X；系列：X。
   const overviewParts = [];
-  if (studio) overviewParts.push('片商：' + studio);
-  if (series) overviewParts.push('系列：' + series);
   // v4.7.0：简介正文纳入翻译——优先用译文（tv('summary')），未翻译/关闭时回退原文。
   // 译文/原文都过同一份 flattenSummary（幂等），保证显示与送翻的文本一致、且始终单行。
   const summaryText = flattenSummary(tv('summary', null, meta.summary));
@@ -2390,7 +2390,7 @@ function handleClearCache() {
 }
 migrateOldCache();
 
-log('v4.8.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.8.1 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (TRANSLATE_BACKEND === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
