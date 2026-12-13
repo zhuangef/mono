@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.8.1 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.8.2 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -31,6 +31,9 @@
 //   v4.7.1：演职人员栏默认不再显示导演（SHOW_DIRECTOR=false），只列演员；改 true 可恢复。
 //   v4.8.0：缓存只保留译文——译文固化到 meta 主字段、删除 _i18n、标记 _translated；
 //           旧缓存带 _i18n 者下次刮削自动重译并迁移；off 时不迁移、已固化条目仍显示译文。
+//   v4.8.2：一键重译——翻译失败(_transFail)条目写回缓存持久化，状态页显示「待重译 N 部」并给
+//           「一键重译」按钮，走 /javdb-cookie/retrans 批量重译写回；成功清标记、失败保留待下次。
+//           重译有 60s 看门狗防卡死；翻译关闭时按钮隐藏。lplugin 需重新导入（新增 retrans 规则）。
 //   v4.8.1：简介(overview)不再写入片商/系列，只保留「简介：summary」正文（标题/分类不变）。
 //   v3.7.6：标题 = 番号 + 标题 + 分类；SenPlayer 简介弹窗会自拼 [title] 在 overview 前，
 //           故 overview 不放番号+标题，避免重复。
@@ -448,6 +451,7 @@ function applyTranslated(meta, list, outs) {
     }
   });
   if (meta._i18n) delete meta._i18n;
+  if (meta._transFail) delete meta._transFail; // v4.8.2：翻译成功后清除失败标记
   meta._translated = 1;
 }
 // 批量翻译 metas（含缓存命中与本次新刮的），按批次切块、TRANS_CONCURRENCY 并发。
@@ -492,6 +496,11 @@ function translateMetas(metas, cb) {
           });
         } else {
           log('translate skip for ' + chunk.length + ' movies (keep original)');
+          // v4.8.2：翻译失败条目打 _transFail 标记并写回缓存，供状态页统计「待重译」与一键重译。
+          chunk.forEach(function (e) {
+            const m = metas[e.code];
+            if (m) { m._transFail = 1; movieSet(e.code, m); }
+          });
         }
       } catch (e) { log('translate apply error ' + e); }
       if (--left <= 0) return done();
@@ -2332,6 +2341,12 @@ function handleStatus() {
   const idx = storeRead(CACHE_INDEX_KEY) || [];
   const actorIdx = storeRead(ACTOR_INDEX_KEY) || [];
   const nCache = idx.length, nActor = actorIdx.length;
+  // v4.8.2：统计翻译失败待重译条目数
+  let nRetrans = 0;
+  if (translateEnabled()) idx.forEach(function (code) {
+    const m = movieGet(code);
+    if (m && m._transFail && !m._translated) nRetrans++;
+  });
   const body = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<title>MetaTube 刮削状态</title></head><body style="font:15px -apple-system;padding:20px;line-height:1.7;max-width:680px">' +
     '<h2>MetaTube 刮削状态</h2>' +
@@ -2342,14 +2357,18 @@ function handleStatus() {
     statusRow('搜索源', MT_FALLBACK ? (MT_PROVIDER || '服务端默认（跨源优先级）') : (MT_PROVIDER || '指定源未设置')) +
     statusRow('演员头像', MT_ACTOR_AVATAR ? '开启' : '关闭') +
     statusRow('演员名归一', ALIAS_ENABLED ? '开启（自建别名表，JavDB 显示名）' : '关闭') +
-    statusRow('翻译', !translateEnabled() ? '关闭' : (_deeplDisabled ? '已停用（失败）' : '开启 → ' + backendName() + '（标题/片商/系列/导演/演员/类别 → ' + DEEPL_TARGET + '）')) +
+    statusRow('翻译', !translateEnabled() ? '关闭' : (_deeplDisabled ? '已停用（失败）' : '开启 → ' + backendName() + '（标题/片商/系列/类别/简介正文 → ' + DEEPL_TARGET + '）')) +
+    statusRow('待重译', !translateEnabled() ? '—（翻译关闭）' :
+      (nRetrans ? '<b style="color:#e65100">' + nRetrans + ' 部</b>' : '无')) +
     statusRow('影片缓存', nCache + ' 部') +
     statusRow('演员头像缓存', nActor + ' 位演员') +
     statusRow('缓存有效期', '30 天') +
     '</tbody></table>' +
     '<h3>操作</h3><p style="margin-top:8px">' +
+    (translateEnabled() ? '<a href="' + NEW_BASE + '/retrans">🔁 一键重译' + (nRetrans ? '（' + nRetrans + ' 部）' : '') + '</a>　·　' : '') +
     '<a href="' + NEW_BASE + '/clear">🗑️ 清空缓存（强制重新刮削）</a>　·　' +
     '<a href="' + NEW_BASE + '/status">刷新状态</a></p>' +
+    '<p style="color:#888;font-size:13px">一键重译：只对之前翻译失败保留原文的影片重试，成功后写入译文缓存，下次打开即为中文。</p>' +
     '<p style="color:#888;font-size:13px">本页由 LOON 在请求阶段直接返回，不会真正访问该网站。</p>' +
     '</body></html>';
   return $done({ response: { status: 200,
@@ -2388,9 +2407,48 @@ function handleClearCache() {
       '<p style="color:#888;font-size:13px">手动匹配的身份映射已保留（不再随缓存清除），已手动匹配的影片不会被清空。</p>' +
       '<p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>' } });
 }
+// v4.8.2：一键重译——把缓存里翻译失败(_transFail)的条目重新翻译并写回。
+// 只处理「翻译开启且确实失败过」的条目；成功则清标记+固化译文，失败保留标记待下次再点。
+function handleRetranslate() {
+  const htmlHead = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>重译结果</title></head><body style="font:15px -apple-system;padding:20px;line-height:1.7;max-width:680px">';
+  const done = function (title, color, msg) {
+    return $done({ response: { status: 200,
+      headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+      body: htmlHead + '<h2 style="color:' + color + '">' + title + '</h2><p>' + msg + '</p>' +
+        '<p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>' } });
+  };
+  if (!translateEnabled()) return done('翻译未开启', '#c62828', '请先把脚本配置区的 TRANSLATE_BACKEND 改为 index 或 deepl 后再重译。');
+  const idx = storeRead(CACHE_INDEX_KEY) || [];
+  const metas = {};
+  idx.forEach(function (code) {
+    const m = movieGet(code);
+    if (m && m._transFail && !m._translated) metas[code] = m;
+  });
+  const codes = Object.keys(metas);
+  if (!codes.length) return done('没有待重译条目', '#2e7d32', '缓存里没有翻译失败待重译的影片。');
+  log('retranslate start n=' + codes.length);
+  let emitted = false;
+  // 看门狗：重译涉及网络，若底层卡住也要给结果页，绝不无限挂起。
+  later(function () {
+    if (emitted) return;
+    emitted = true;
+    done('重译超时', '#e65100', '本次重译超时，可能有条目未翻成功，稍后可再点一次重试。');
+  }, 60000);
+  translateMetas(metas, function () {
+    if (emitted) return;
+    emitted = true;
+    const ok = codes.filter(function (c) { return metas[c] && metas[c]._translated; }).length;
+    const left = codes.length - ok;
+    log('retranslate done ok=' + ok + ' left=' + left);
+    done('重译完成', '#2e7d32', '成功 ' + ok + ' / ' + codes.length + ' 部' +
+      (left ? '（' + left + ' 部仍失败，保留原文，稍后可再点一次）' : '，全部已写入译文缓存。'));
+  });
+}
+
 migrateOldCache();
 
-log('v4.8.1 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.8.2 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (TRANSLATE_BACKEND === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
@@ -2410,12 +2468,14 @@ if (reqUrl.indexOf('/api/scrape/v1/match/batch') >= 0) {
 } else if (isManualSearch || isManualMedia) {
   log((isManualSearch ? 'manual search' : 'manual media') + ' HIT | node=' + _hitHost + ' | stage=' + (hasResp ? 'response' : 'request'));
 }
-const _cm = reqUrl.match(/\/javdb-cookie\/(status|clear)/);
+const _cm = reqUrl.match(/\/javdb-cookie\/(status|clear|retrans)/);
 const ctrlPath = _cm ? _cm[1] : '';
 if (ctrlPath === 'status') {
   handleStatus();
 } else if (ctrlPath === 'clear') {
   handleClearCache();
+} else if (ctrlPath === 'retrans') {
+  handleRetranslate();
 } else if (reqUrl.indexOf('image.tmdb.org') >= 0) {
   handleImage();
 } else if (isManualSearch) {
