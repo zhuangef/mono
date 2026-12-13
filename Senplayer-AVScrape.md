@@ -1,7 +1,16 @@
-# Senplayer-AVScrape v4.8.0 — MetaTube 源 + JavDB 兜底（B站免费翻译默认开启）
+# Senplayer-AVScrape v4.8.1 — MetaTube 源 + JavDB 兜底（B站免费翻译默认开启）
 
-> **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v4.8.0 只改 js 内翻译缓存逻辑，未改 lplugin 规则，直接覆盖 js 即可生效。
+> **部署方式**：覆盖同名 `Senplayer-AVScrape.js` 即可。v4.8.1 只改 js 内简介(overview)拼装逻辑，未改 lplugin 规则，直接覆盖 js 即可生效。
 > ⚠️ **v3.8.0 起必须重新导入 lplugin**（新增了 3 条手动匹配规则，仅覆盖 js 不生效）：删掉旧插件，用当前 `Senplayer-AVScrape.lplugin` 重新导入一次。
+
+## v4.8.1：简介不再写入片商和系列
+
+按需求，简介栏（overview）**只保留简介正文**，不再写入 `片商：X` 和 `系列：X`：
+
+- 旧：`片商：マドンナ；系列：X；简介：正文`
+- 新：`简介：正文`（无简介时 overview 为空）
+
+标题（番号 + 标题 + 分类）、`tagline`、演员栏、导演栏等其他字段不受影响；译文仍正常回填到简介正文。只改 js，直接覆盖即可。
 
 ## v4.8.0：内部缓存只保留译文（不再原文 + 译文双份）
 
