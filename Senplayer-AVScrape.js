@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.11.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.12.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -41,6 +41,10 @@
 //           lplugin 声明 artworkCache=switch，规则 argument=[{artworkCache}] 传入，脚本读 $argument.artworkCache
 //           （Boolean）；优先级 $argument > v4.10.0 持久化 > 默认值。状态页检测到插件开关则只读并提示去插件设置改。
 //           lplugin 必须重新导入（新增 [Argument] 段 + 各规则 argument）。
+//   v4.12.0：修复「翻译失败拖垮批量刮削」——网络层失败 status=0（DNS/TLS/连接/超时）不再重试，
+//           直接降级保留原文并熔断本次运行（避免多批次反复卡）；单次超时 30s→10s；仅 429/5xx 重试 1 次；
+//           translateMetas 加 14s 总预算看门狗，即便底层不回调也强制放行 emit，绝不卡住 $done。
+//           症状：批量刮削变慢/超时无响应 + 日志出现 index translate failed status=0。
 //   v3.7.6：标题 = 番号 + 标题 + 分类；SenPlayer 简介弹窗会自拼 [title] 在 overview 前，
 //           故 overview 不放番号+标题，只留 片商：X；系列：X；简介：summary，避免重复。
 //   v3.7.8：summary 含换行时压成单行再拼进 overview（中日文断行直接接上，西文断行补空格，<br> 去掉）。
@@ -169,7 +173,12 @@ const DEEPL_SOURCE = 'JA';            // DeepL 强制源语言，避免日文人
 const DEEPL_BATCH = 50;               // DeepL 单请求文本条数上限
 const TRANS_CONCURRENCY = 3;          // 同时发出的翻译请求数（避免被风控/限流）
 const TRANS_MIN_GAP_MS = 120;         // 相邻翻译请求最小间隔
-const TRANS_TIMEOUT_MS = 30000;       // 单次翻译超时（大模型 30s 更稳）
+const TRANS_TIMEOUT_MS = 10000;       // v4.12.0：单次翻译超时 30s→10s。网络不通(status=0)时不再空等 30s。
+const TRANS_BUDGET_MS = 14000;        // v4.12.0：整个翻译阶段总预算看门狗——到点强制放行 emit，绝不卡住刮削。
+// v4.12.0：网络层失败(status=0 = DNS/TLS/连接失败/超时)不再重试。
+//   理由：这种失败重试通常仍不通，只会把「一次刮削」拖成 2×超时 甚至多批次累积。
+//   仅对服务端明确可恢复的 429/5xx 重试 1 次；status=0 直接降级保留原文并熔断本次运行。
+const TRANS_RETRY_ON_NETWORK = false;
 const SHOW_DIRECTOR = false;          // v4.7.1：演职人员栏是否显示导演；默认关闭，只显示演员
 // ---- 图片落盘（v4.9.0 开关 / v4.10.0 状态页切换 / v4.11.0 插件设置原生开关）----
 // 预览剧照（伪路径 -pN-）是否让 SenPlayer 落盘缓存。
@@ -318,7 +327,16 @@ function indexTranslate(texts, cb) {
   let attempt = 0, settled = false;
   const finish = function (out) { if (settled) return; settled = true; cb(out); };
   const retryOrFail = function (status) {
-    if (attempt < 2 && (status === 0 || status === 429 || status >= 500)) {
+    // v4.12.0：status=0 是网络层失败（DNS/TLS/连接/超时）。这种失败重试通常还是不通，
+    //   只会把刮削拖长。直接降级保留原文，并熔断本次运行内后续翻译，避免多批次反复卡。
+    if (status === 0 && !TRANS_RETRY_ON_NETWORK) {
+      _deeplDisabled = true;
+      log('index translate network fail status=0 n=' + texts.length + ' -> disable translate this run');
+      return finish(null);
+    }
+    // 仅服务端明确可恢复错误 429/5xx 重试 1 次（不再对 status=0 重试）。
+    const retryable = (status === 429 || status >= 500);
+    if (retryable && attempt < 2) {
       log('index translate retry status=' + status + ' attempt=' + attempt);
       return later(send, 600 * attempt);
     }
@@ -345,6 +363,9 @@ function indexTranslate(texts, cb) {
     return outs;
   };
   const send = function () {
+    // v4.12.0：并发批次下，若另一批已因网络失败熔断，本批尚未发出的请求直接降级，
+    //   不再产生多余的网络请求（配合「status=0 熔断本次运行」）。
+    if (_deeplDisabled) return finish(null);
     attempt++;
     let done = false;
     later(function () { if (!done) { done = true; retryOrFail(0); } }, TRANS_TIMEOUT_MS);
@@ -391,7 +412,14 @@ function deeplTranslate(texts, cb) {
   let attempt = 0, settled = false;
   const finish = function (out) { if (settled) return; settled = true; cb(out); };
   const retryOrFail = function (status) {
-    if (attempt < 2 && (status === 0 || status === 429 || status === 529 || status >= 500)) {
+    // v4.12.0：同 index——网络层失败(status=0)不重试，降级并熔断本次运行。
+    if (status === 0 && !TRANS_RETRY_ON_NETWORK) {
+      _deeplDisabled = true;
+      log('deepl network fail status=0 n=' + texts.length + ' -> disable translate this run');
+      return finish(null);
+    }
+    const retryable = (status === 429 || status === 529 || status >= 500);
+    if (retryable && attempt < 2) {
       log('deepl retry status=' + status + ' attempt=' + attempt);
       return later(send, 600 * attempt);
     }
@@ -399,6 +427,7 @@ function deeplTranslate(texts, cb) {
     finish(null);
   };
   const send = function () {
+    if (_deeplDisabled) return finish(null); // v4.12.0：并发批次熔断后不再发多余请求
     attempt++;
     let done = false;
     later(function () { if (!done) { done = true; retryOrFail(0); } }, TRANS_TIMEOUT_MS);
@@ -519,6 +548,9 @@ function translateMetas(metas, cb) {
   if (cur.length) chunks.push(cur);
   let left = chunks.length, finished = false, next = 0;
   const done = function () { if (!finished) { finished = true; cb(); } };
+  // v4.12.0：翻译阶段总预算看门狗——即便底层 $httpClient 卡住不回调（LOON 偶发），
+  //   到点也强制放行 emit()，绝不因翻译阻断整个刮削响应（顶多这批保留原文）。
+  later(done, TRANS_BUDGET_MS);
   const run = function () {
     if (next >= chunks.length) return;
     const chunk = chunks[next++];
@@ -2469,7 +2501,7 @@ function handleSetArtwork() {
 }
 migrateOldCache();
 
-log('v4.11.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.12.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (TRANSLATE_BACKEND === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
@@ -2478,7 +2510,8 @@ log('v4.11.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + '
     ' | concurrency=' + MT_CONCURRENCY + ' gap=' + MIN_GAP_MS + '~' + (MIN_GAP_MS + GAP_JITTER_MS) + 'ms' +
     ' | cache=sharded-v11 | revision=31 | image=immutable-1y | artworkCache=' + (artworkCacheOn() ? 'ON' : 'OFF') +
     '(' + (pluginArtworkArgAvailable() ? 'plugin' : 'legacy') + ')' +
-    ' | javbusReferer=ON | jdbAppCover=ON | director=' + (SHOW_DIRECTOR ? 'ON' : 'OFF'));
+    ' | javbusReferer=ON | jdbAppCover=ON | director=' + (SHOW_DIRECTOR ? 'ON' : 'OFF') +
+    ' | transTimeout=' + TRANS_TIMEOUT_MS + 'ms/' + TRANS_BUDGET_MS + 'ms');
 
 // ============ 顶层分发 ============
 const reqUrl = String(($request && $request.url) || '');
