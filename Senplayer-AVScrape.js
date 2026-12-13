@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.8.4 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.8.5 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -40,6 +40,11 @@
 //   v4.8.4：翻译开关移入 LOON 插件设置页原生 [Argument] switch（translate，默认 true=开启）。
 //           脚本读 $argument.translate 经 activeTranslateBackend() 统一：关→off、开→用代码常量后端、
 //           未传参(未重导 lplugin)→回退常量。启动日志 translate=...(plugin/legacy)。lplugin 需重新导入（新增 [Argument] + 各规则 argument）。
+//   v4.8.5：预览剧照落盘开关移入 LOON 插件设置页原生 [Argument] switch（artworkCache，默认 true=落盘）。
+//           只控制详情页预览剧照(-pN-)：开→immutable 落盘、关→no-store 不落盘省空间；
+//           posterThumb 竖版海报 / cover 横版封面(-c) / 演员头像(-a) 始终落盘不受影响。
+//           脚本经健壮的 pluginArg() 读取（兼容 $argument 为对象/数组/标量），优先级插件开关>默认值true。
+//           lplugin 需重新导入（新增 artworkCache switch + 各规则 argument 追加第二参数）；状态页显示当前值。
 //   v4.8.1：简介(overview)不再写入片商/系列，只保留「简介：summary」正文（标题/分类不变）。
 //   v3.7.6：标题 = 番号 + 标题 + 分类；SenPlayer 简介弹窗会自拼 [title] 在 overview 前，
 //           故 overview 不放番号+标题，避免重复。
@@ -163,22 +168,65 @@ const TRANSLATE_BACKEND = 'index';    // 'index' | 'deepl' | 'off'（代码默�
 //   - 插件开关开(true)  → 用代码常量 TRANSLATE_BACKEND 选后端（默认 index）
 //   - 未传该参数（未重导 lplugin / 老环境）→ 回退代码常量（保持默认开启现状）
 //   这样普通用户不用改 JS，在插件界面即可一键开关翻译；脚本常量仍是高级兜底与后端选择。
+// v4.8.5：健壮读取插件 [Argument] 传参。LOON 不同版本/不同参数个数下 $argument 形态不一：
+//   可能是具名对象 {$argument.translate, $argument.artworkCache}，也可能是按规则 argument 顺序的数组
+//   [translate, artworkCache]，单参数时还可能是标量。统一按「名字优先、数组顺序兜底」取值，
+//   确保同时传两个参数时 translate/artworkCache 都不串位、不失效。
+function pluginArg(name, index) {
+  try {
+    if (typeof $argument === 'undefined' || $argument === null) return undefined;
+    // 数组：按 argument=[{a},{b}] 顺序取
+    if (Array.isArray($argument)) {
+      return typeof $argument[index] !== 'undefined' ? $argument[index] : undefined;
+    }
+    // 具名对象：按参数名取
+    if (typeof $argument === 'object') {
+      return typeof $argument[name] !== 'undefined' ? $argument[name] : undefined;
+    }
+    // 标量：部分引擎把多参数拼成逗号串 "a,b"，按下标拆
+    const s = String($argument);
+    if (s.indexOf(',') >= 0) {
+      const parts = s.split(',');
+      if (typeof parts[index] !== 'undefined') return parts[index].trim();
+    }
+    return index === 0 ? $argument : undefined;
+  } catch (e) {}
+  return undefined;
+}
 function pluginTranslateArgAvailable() {
-  try { return typeof $argument !== 'undefined' && $argument && typeof $argument.translate !== 'undefined'; }
-  catch (e) { return false; }
+  return pluginArg('translate', 0) !== undefined;
 }
 function activeTranslateBackend() {
-  try {
-    if (typeof $argument !== 'undefined' && $argument && typeof $argument.translate !== 'undefined') {
-      const a = $argument.translate;
-      let on;
-      if (typeof a === 'boolean') on = a;
-      else on = /^(1|true|yes|on)$/i.test(String(a).trim()); // 兼容字符串 1/true/yes/on
-      if (!on) return 'off';                       // 开关关 → 强制关闭
-    }
-  } catch (e) {}
+  const a = pluginArg('translate', 0);
+  if (a !== undefined && a !== null) {
+    let on;
+    if (typeof a === 'boolean') on = a;
+    else on = /^(1|true|yes|on)$/i.test(String(a).trim()); // 兼容字符串 1/true/yes/on
+    if (!on) return 'off';                       // 开关关 → 强制关闭
+  }
   return TRANSLATE_BACKEND;                        // 开关开/未传参 → 用代码常量
 }
+
+// ============ 预览剧照落盘开关（v4.8.5） ============
+// 只控制详情页「预览剧照」伪路径 -pN- 是否让 SenPlayer 落盘缓存：
+//   开(true，默认) → 回图带 immutable 落盘头（保持现状）；
+//   关(false)      → 回图发 no-store，SenPlayer 不落盘、每次浏览重新走 LOON 回图，省本地空间。
+// 竖版海报(poster/无后缀)、横版封面(-c)、演员头像(-a)不受此开关影响，始终落盘。
+// 未传该参数（未重导 lplugin / 老环境）→ 回退默认值 true，保持默认落盘现状。
+const ARTWORK_CACHE_DEFAULT = true;
+function pluginArtworkArgAvailable() {
+  return pluginArg('artworkCache', 1) !== undefined;
+}
+function artworkCacheOn() {
+  const a = pluginArg('artworkCache', 1);
+  if (a === undefined || a === null) return ARTWORK_CACHE_DEFAULT;
+  if (typeof a === 'boolean') return a;
+  const s = String(a).trim().toLowerCase();
+  if (/^(0|false|no|off)$/.test(s)) return false;
+  if (/^(1|true|yes|on)$/.test(s)) return true;
+  return ARTWORK_CACHE_DEFAULT;
+}
+
 const INDEX_API = 'https://index-translate.bilibili.com/v1/chat/completions';
 const INDEX_MODEL = 'Index-Translate-35B-A3B';
 const INDEX_TARGET = '简体中文';       // 目标语言（写在提示词里）
@@ -2129,6 +2177,7 @@ function handleImage() {
   // 只读当前这一部的分片，且不检查 TTL（分片在就能回图，见 movieGetForImage）。
   const meta = movieGetForImage(code);
   const hit = meta ? { meta: meta } : null;
+  const isPreview = m[2] === 'p';   // v4.8.5：-pN- 预览剧照受落盘开关控制；其余始终落盘
   const isPoster = !m[2] && !/-c-v\d+\.jpg/i.test(url);
   let target = hit && hit.meta ? (hit.meta.posterThumb || hit.meta.cover) : null;
   // 老缓存里的 pl.jpg 横图也在这里转竖版，无需重刮即可显示竖版海报。
@@ -2144,18 +2193,28 @@ function handleImage() {
     // v4.2.0：javbus 图已改为带 Referer 回图，不再需要「改用预览图兜底」；
     // 保留 cover 作为海报取图失败时的常规 fallback（302 前再试一次另一张图）。
     let fallback = isPoster && hit && hit.meta && hit.meta.cover && hit.meta.cover !== cover ? hit.meta.cover : null;
-    log('image serve ' + code + (m[2] === 'a' ? ' actor' : ''));
+    log('image serve ' + code + (m[2] === 'a' ? ' actor' : '') +
+      (isPreview ? (' preview/' + (artworkCacheOn() ? 'immutable' : 'no-store')) : ''));
     // v4.2.0：javbus 图带同源 Referer + UA 回图（防盗链），其他源不带头。
     // v4.2.1：手动跟随 3xx 重定向——DMM 预览图(jp-N.jpg)常 302 到 pics.dmm.com 实际 CDN，
     //         旧版非 200 就 302 回原 URL 让 SenPlayer 直连（同样拿不到），详情预览图全挂。
     //         改为在 LOON 端跟到最终字节再回传；跨域名时按新 URL 重算 Referer。
     // v4.5.0：无水印封面响应头（APP CDN 解码后的字节可能是 jpeg/png/webp）。
     const imgDone = function (bytes, mime) {
-      const headers = {
-        'Content-Type': mime || 'image/jpeg',
-        'Cache-Control': 'public, max-age=31536000, immutable',
-        'Expires': new Date(Date.now() + 31536000 * 1000).toUTCString()
-      };
+      // v4.8.5：仅预览剧照(-pN-)在落盘开关关闭时发 no-store 让 SenPlayer 不落盘；
+      // 竖版海报、横版封面(-c)、演员头像(-a)始终 immutable 落盘，不受开关影响。
+      const noCache = isPreview && !artworkCacheOn();
+      const headers = noCache
+        ? {
+            'Content-Type': mime || 'image/jpeg',
+            'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+            'Expires': '0'
+          }
+        : {
+            'Content-Type': mime || 'image/jpeg',
+            'Cache-Control': 'public, max-age=31536000, immutable',
+            'Expires': new Date(Date.now() + 31536000 * 1000).toUTCString()
+          };
       return $done({ response: { status: 200, headers: headers, body: bytes } });
     };
     // v4.5.0：JavDB 源图优先走 APP CDN 拿无水印封面（首字节 XOR 加密），
@@ -2393,6 +2452,11 @@ function handleStatus() {
       (nRetrans ? '<b style="color:#e65100">' + nRetrans + ' 部</b>' : '无')) +
     statusRow('影片缓存', nCache + ' 部') +
     statusRow('演员头像缓存', nActor + ' 位演员') +
+    statusRow('预览剧照落盘', (artworkCacheOn()
+      ? '<b style="color:#2e7d32">开启（immutable 落盘）</b>'
+      : '<b style="color:#c62828">关闭（no-store，不落盘省空间）</b>') +
+      '　<span style="color:#888;font-size:12px">（' + (pluginArtworkArgAvailable() ? '插件设置开关' : '默认值') +
+      '；仅预览剧照，海报/封面/演员头像始终落盘）</span>') +
     statusRow('缓存有效期', '30 天') +
     '</tbody></table>' +
     '<h3>操作</h3><p style="margin-top:8px">' +
@@ -2482,7 +2546,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.8.4 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.8.5 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
@@ -2490,7 +2554,9 @@ log('v4.8.4 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']
                       '(' + (pluginTranslateArgAvailable() ? 'plugin' : 'legacy') + ')' +
     ' | alias=' + (ALIAS_ENABLED ? 'ON' : 'OFF') +
     ' | concurrency=' + MT_CONCURRENCY + ' gap=' + MIN_GAP_MS + '~' + (MIN_GAP_MS + GAP_JITTER_MS) + 'ms' +
-    ' | cache=sharded-v11 | revision=31 | image=immutable-1y | javbusReferer=ON | jdbAppCover=ON | director=' + (SHOW_DIRECTOR ? 'ON' : 'OFF'));
+    ' | cache=sharded-v11 | revision=31 | image=immutable-1y | artworkCache=' + (artworkCacheOn() ? 'ON' : 'OFF') +
+      '(' + (pluginArtworkArgAvailable() ? 'plugin' : 'legacy') + ')' +
+    ' | javbusReferer=ON | jdbAppCover=ON | director=' + (SHOW_DIRECTOR ? 'ON' : 'OFF'));
 
 // ============ 顶层分发 ============
 const reqUrl = String(($request && $request.url) || '');
