@@ -134,7 +134,12 @@ const DEEPL_BATCH = 50;               // DeepL 单请求文本条数上限
 const TRANS_CONCURRENCY = 2;          // 同时发出的翻译请求数（降到 2 减轻 B站 API 排队/限流）
 const TRANS_MIN_GAP_MS = 120;         // 相邻翻译请求最小间隔
 const TRANS_TIMEOUT_MS = 30000;       // 刮削主链路单次翻译超时（30s；失败/超时立即回原文、不重试）
-const TRANS_TIMEOUT_RETRANS_MS = 600000; // 状态页「一键补翻」单次翻译超时（60s；不占客户端接收窗口，放宽以提升补翻成功率）
+const TRANS_TIMEOUT_RETRANS_MS = 60000; // 状态页「一键补翻」单次翻译超时（60s；不占客户端接收窗口，放宽以提升补翻成功率）
+// 「一键补翻」专用吞吐：补翻不占 SenPlayer 接收窗口（独立状态页、规则 timeout=90），
+//   用大批次+高并发一次尽量补完；刮削仍用 INDEX_BATCH=15 / TRANS_CONCURRENCY=2 保客户端窗口。
+const RETRANS_BATCH = 30;              // 补翻单批文本条数（刮削 15 → 补翻 30，批次减半、吞吐翻倍）
+const RETRANS_CONCURRENCY = 4;         // 补翻并发请求数（刮削 2 → 补翻 4）
+const RETRANS_WATCHDOG_MS = 85000;     // 补翻整体看门狗（规则 timeout=90，留 5s 余量）
 const SHOW_DIRECTOR = false;          // 演职人员栏是否显示导演；默认关闭，只显示演员
 // ---- 演员名归一（自建别名表） ----
 // 同一演员的不同名字（曾用名/日文原名等）统一显示为自建表中的规范名（JavDB 显示名，中文名）。
@@ -428,9 +433,13 @@ function applyTranslated(meta, list, outs) {
   meta._translated = 1;
 }
 // 批量翻译 metas（含缓存命中与本次新刮的），按批次切块、TRANS_CONCURRENCY 并发。
-function translateMetas(metas, cb, timeoutMs) {
+function translateMetas(metas, cb, timeoutMs, opts) {
   if (!translateEnabled() || _deeplDisabled) return cb();
-  const batchSize = activeTranslateBackend() === 'deepl' ? DEEPL_BATCH : INDEX_BATCH;
+  opts = opts || {};
+  // 批次/并发可由调用方覆盖：补翻用大批次(RETRANS_BATCH)+高并发(RETRANS_CONCURRENCY)一次补完；
+  //   刮削不传，仍用 INDEX_BATCH / TRANS_CONCURRENCY 保客户端接收窗口。
+  const batchSize = opts.batchSize || (activeTranslateBackend() === 'deepl' ? DEEPL_BATCH : INDEX_BATCH);
+  const concurrency = opts.concurrency || TRANS_CONCURRENCY;
   const codes = Object.keys(metas).filter(function (c) {
     const m = metas[c];
     // 只跳过已固化译文的条目（_translated）。旧缓存虽带 _i18n 但主字段仍是
@@ -480,7 +489,7 @@ function translateMetas(metas, cb, timeoutMs) {
       run();
     }, timeoutMs);
   };
-  const n = Math.min(TRANS_CONCURRENCY, chunks.length);
+  const n = Math.min(concurrency, chunks.length);
   for (let i = 0; i < n; i++) run();
 }
 
@@ -2427,7 +2436,7 @@ function handleRetranslate() {
     if (emitted) return;
     emitted = true;
     done('补翻超时', '#e65100', '本次补翻超时，可能有条目未翻成功，稍后可再点一次重试。');
-  }, 80000);
+  }, RETRANS_WATCHDOG_MS);
   // 补翻不占用 SenPlayer 接收窗口（独立状态页、规则 timeout=90），放宽单次翻译超时到 60s 提升成功率。
   translateMetas(metas, function () {
     if (emitted) return;
@@ -2437,7 +2446,7 @@ function handleRetranslate() {
     log('retranslate done ok=' + ok + ' left=' + left);
     done('补翻完成', '#2e7d32', '成功 ' + ok + ' / ' + codes.length + ' 部' +
       (left ? '（' + left + ' 部仍失败，保留原文，稍后可再点一次）' : '，全部已写入译文缓存。'));
-  }, TRANS_TIMEOUT_RETRANS_MS);
+  }, TRANS_TIMEOUT_RETRANS_MS, { batchSize: RETRANS_BATCH, concurrency: RETRANS_CONCURRENCY });
 }
 
 migrateOldCache();
