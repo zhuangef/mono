@@ -9,6 +9,7 @@
 //   封面与演员头像走本地回图（handleImage），带长期 immutable 缓存头，由 SenPlayer 落盘。
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
+//   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
 //   v4.8.5：预览剧照落盘开关移入 LOON 插件设置页原生 [Argument] switch（artworkCache，默认 true=落盘）。
 //           只控制详情页预览剧照(-pN-)：开→immutable 落盘、关→no-store 不落盘省空间；
 //           posterThumb 竖版海报 / cover 横版封面(-c) / 演员头像(-a) 始终落盘不受影响。
@@ -178,7 +179,12 @@ const MANUAL_ID_INDEX = 'avs_manual_id_v1_index';         // 手动匹配伪 id 
 // 伪 id->番号 映射是「手动匹配的身份索引」，不是刮削缓存。旧版 24h 过期会让
 // 手动匹配隔天在 media/batch 找不到映射 -> passthrough -> 空壳。改为长期有效（随覆盖更新）。
 const MANUAL_TTL_MS = 3650 * 24 * 3600 * 1000;           // 伪 id 映射有效期 10 年（等同长期）
-const CACHE_TTL_MS = 30 * 24 * 3600 * 1000;
+// 缓存有效期：不限时。影片/演员头像分片缓存永不因时间过期，只有手动清缓存(/clear)
+//   或脏缓存自检会淘汰；图床 URL 稳定时旧缓存可一直复用，不必 30 天重刮一次。
+const CACHE_UNLIMITED = true;
+// 仅用于 metadataSync.nextCheckAt（客户端下一次复查时间），与缓存本身有效期无关。
+//   给一个 10 年的有限值，避免 Infinity/undefined 参与时间运算写坏响应体。
+const CACHE_TTL_MS = 3650 * 24 * 3600 * 1000;
 const WATCHDOG_MS = 108000;
 const NEW_BASE = 'https://javdb.com/javdb-cookie';        // 控制页入口（javdb 永久域名，Safari 可打开）
 
@@ -525,12 +531,12 @@ function backendLabel() {
 // 每个番号/演员一个独立 key，读写只碰当前这一条，杜绝「整体序列化上千部」。
 function movieGet(code) {
   const rec = storeRead(CACHE_PREFIX + code);
-  if (rec && rec.meta && Date.now() - (rec.ts || 0) < CACHE_TTL_MS) return rec.meta;
+  if (rec && rec.meta && (CACHE_UNLIMITED || Date.now() - (rec.ts || 0) < CACHE_TTL_MS)) return rec.meta;
   return null;
 }
 // 回图专用：只要有分片缓存就返回，不检查 TTL。
-// 图片已落盘在 SenPlayer 后一般不再回图；万一 SenPlayer 清了图片缓存而分片已过 30 天，
-// 仍应能回图（图片 URL 稳定，过期也有效），否则图会变空。
+// 缓存本身已不限时（见 CACHE_UNLIMITED）；图片落盘在 SenPlayer 后一般不再回图，
+// 万一 SenPlayer 清了自身图片缓存而分片仍在，仍应能回图（图片 URL 稳定、不过期也有效），否则图会变空。
 function movieGetForImage(code) {
   const rec = storeRead(CACHE_PREFIX + code);
   return (rec && rec.meta) ? rec.meta : null;
@@ -542,7 +548,7 @@ function movieSet(code, meta) {
 }
 function actorGet(name) {
   const rec = storeRead(ACTOR_PREFIX + name);
-  if (rec && rec.url && Date.now() - (rec.ts || 0) < CACHE_TTL_MS) return rec.url;
+  if (rec && rec.url && (CACHE_UNLIMITED || Date.now() - (rec.ts || 0) < CACHE_TTL_MS)) return rec.url;
   return null;
 }
 function actorSet(name, url) {
@@ -2349,7 +2355,7 @@ function handleStatus() {
       : '<b style="color:#c62828">关闭（no-store，不落盘省空间）</b>') +
       '　<span style="color:#888;font-size:12px">（' + (pluginArtworkArgAvailable() ? '插件设置开关' : '默认值') +
       '；仅预览剧照，海报/封面/演员头像始终落盘）</span>') +
-    statusRow('缓存有效期', '30 天') +
+    statusRow('缓存有效期', '不限时（永久有效，仅手动清缓存生效）') +
     '</tbody></table>' +
     '<h3>操作</h3><p style="margin-top:8px">' +
     (translateEnabled() ? '<a href="' + NEW_BASE + '/retrans">🔁 一键补翻' + (nRetrans ? '（' + nRetrans + ' 部）' : '') + '</a>　·　' : '') +
@@ -2446,7 +2452,7 @@ log('v4.8.5 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']
                       '(' + (pluginTranslateArgAvailable() ? 'plugin' : 'legacy') + ')' +
     ' | alias=' + (ALIAS_ENABLED ? 'ON' : 'OFF') +
     ' | concurrency=' + MT_CONCURRENCY + ' gap=' + MIN_GAP_MS + '~' + (MIN_GAP_MS + GAP_JITTER_MS) + 'ms' +
-    ' | cache=sharded-v11 | revision=31 | image=immutable-1y | artworkCache=' + (artworkCacheOn() ? 'ON' : 'OFF') +
+    ' | cache=sharded-v11 | revision=31 | image=immutable-1y | cacheTTL=unlimited | artworkCache=' + (artworkCacheOn() ? 'ON' : 'OFF') +
       '(' + (pluginArtworkArgAvailable() ? 'plugin' : 'legacy') + ')' +
     ' | javbusReferer=ON | jdbAppCover=ON | director=' + (SHOW_DIRECTOR ? 'ON' : 'OFF'));
 
