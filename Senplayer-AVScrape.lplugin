@@ -31,7 +31,7 @@ http-request ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/media/batch script-
 http-response ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/media/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, requires-body=true, timeout=120, tag=AVScrape-MediaResp, argument=[{translate},{artworkCache}]
 http-request ^https://image\.tmdb\.org/t/p/[^/]+/javdb/ script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, timeout=5, tag=AVScrape-Img, argument=[{translate},{artworkCache}]
 http-request ^https://javdb\.com/javdb-cookie/(status|clear) script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, timeout=5, tag=AVScrape-Status, argument=[{translate},{artworkCache}]
-http-request ^https://javdb\.com/javdb-cookie/retrans script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, timeout=90, tag=AVScrape-Retrans, argument=[{translate},{artworkCache}]
+http-request ^https://javdb\.com/javdb-cookie/retrans script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, timeout=300, tag=AVScrape-Retrans, argument=[{translate},{artworkCache}]
 
 [MITM]
 hostname = *.senmuse.com, image.tmdb.org, javdb.com
