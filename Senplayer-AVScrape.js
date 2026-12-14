@@ -133,7 +133,7 @@ const DEEPL_SOURCE = 'JA';            // DeepL 强制源语言，避免日文人
 const DEEPL_BATCH = 50;               // DeepL 单请求文本条数上限
 const TRANS_CONCURRENCY = 3;          // 同时发出的翻译请求数（避免被风控/限流）
 const TRANS_MIN_GAP_MS = 120;         // 相邻翻译请求最小间隔
-const TRANS_TIMEOUT_MS = 30000;       // 单次翻译超时（大模型 30s 更稳）
+const TRANS_TIMEOUT_MS = 10000;       // 单次翻译超时（10s 足够，失败/超时立即回退原文，不重试、不拖刮削窗口）
 const SHOW_DIRECTOR = false;          // 演职人员栏是否显示导演；默认关闭，只显示演员
 // ---- 演员名归一（自建别名表） ----
 // 同一演员的不同名字（曾用名/日文原名等）统一显示为自建表中的规范名（JavDB 显示名，中文名）。
@@ -254,12 +254,9 @@ function indexTranslate(texts, cb) {
   });
   let attempt = 0, settled = false;
   const finish = function (out) { if (settled) return; settled = true; cb(out); };
+  // 失败/超时立即回退原文，不重试——避免 status=0 时重试叠加超时拖过客户端接收窗口。
   const retryOrFail = function (status) {
-    if (attempt < 2 && (status === 0 || status === 429 || status >= 500)) {
-      log('index translate retry status=' + status + ' attempt=' + attempt);
-      return later(send, 600 * attempt);
-    }
-    log('index translate failed status=' + status + ' n=' + texts.length);
+    log('index translate failed status=' + status + ' n=' + texts.length + ' (keep original)');
     finish(null);
   };
   const parseOut = function (raw) {
@@ -318,7 +315,7 @@ function indexTranslate(texts, cb) {
 
 // ============ DeepL 翻译（TRANSLATE_BACKEND='deepl' 时兼容保留） ============
 // 单次 POST /v2/translate：texts 一批，返回同长度译文数组；失败返回 null（由调用方保留原文）。
-// 429/529/5xx/超时最多重试 2 次；401/403/456(配额) 本次运行内直接停用翻译。
+// 失败/超时立即返回 null（由调用方保留原文），不重试——与 Index 后端行为一致。
 function deeplTranslate(texts, cb) {
   // 老版本内核/测试桩可能没有 post，直接跳过翻译，绝不拖慢或阻断刮削。
   if (_deeplDisabled || !texts || !texts.length || typeof $httpClient === 'undefined' || typeof $httpClient.post !== 'function') return cb(null);
@@ -327,12 +324,9 @@ function deeplTranslate(texts, cb) {
   const body = JSON.stringify(payload);
   let attempt = 0, settled = false;
   const finish = function (out) { if (settled) return; settled = true; cb(out); };
+  // 失败/超时立即回退原文，不重试——避免重试叠加超时拖过客户端接收窗口。
   const retryOrFail = function (status) {
-    if (attempt < 2 && (status === 0 || status === 429 || status === 529 || status >= 500)) {
-      log('deepl retry status=' + status + ' attempt=' + attempt);
-      return later(send, 600 * attempt);
-    }
-    log('deepl failed status=' + status + ' n=' + texts.length);
+    log('deepl failed status=' + status + ' n=' + texts.length + ' (keep original)');
     finish(null);
   };
   const send = function () {
