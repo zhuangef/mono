@@ -134,7 +134,7 @@ const DEEPL_BATCH = 50;               // DeepL 单请求文本条数上限
 const TRANS_CONCURRENCY = 2;          // 同时发出的翻译请求数（降到 2 减轻 B站 API 排队/限流）
 const TRANS_MIN_GAP_MS = 120;         // 相邻翻译请求最小间隔
 const TRANS_TIMEOUT_MS = 30000;       // 刮削主链路单次翻译超时（30s；失败/超时立即回原文、不重试）
-const TRANS_TIMEOUT_RETRANS_MS = 60000; // 状态页「一键补翻」单次翻译超时（60s；不占客户端接收窗口，放宽以提升补翻成功率）
+const TRANS_TIMEOUT_RETRANS_MS = 600000; // 状态页「一键补翻」单次翻译超时（60s；不占客户端接收窗口，放宽以提升补翻成功率）
 const SHOW_DIRECTOR = false;          // 演职人员栏是否显示导演；默认关闭，只显示演员
 // ---- 演员名归一（自建别名表） ----
 // 同一演员的不同名字（曾用名/日文原名等）统一显示为自建表中的规范名（JavDB 显示名，中文名）。
