@@ -1,5 +1,5 @@
-#!name=Senplayer-AVScrape (AV番号刮削)
-#!desc=用 MetaTube Server API 刮削番号（搜不到时 JavDB 兜底；支持手动多源匹配），非番号放行不影响正常影片。标题=番号+标题+分类，简介仅正文；番号精确过滤、竖版海报、JavDB 无水印封面、演员头像。翻译默认走 B站 Index-Translate 免费 API（番号级缓存、失败保留原文），状态页可「一键补翻」。插件设置页两个原生开关（均默认开）：「翻译开关」控制是否翻译成简体中文，「预览剧照落盘」控制剧照是否落盘省空间；海报/封面/演员头像始终落盘。状态/清缓存：javdb.com/javdb-cookie/status。
+#!name=Senplayer-AVScrape
+#!desc=Senplayer播放器用 MetaTube Server API 刮削番号（搜不到时 JavDB 兜底；支持手动多源匹配），非番号放行不影响正常影片。「翻译开关」控制是否翻译成简体中文，「艺术图落盘」控制预览图是否落盘省空间；海报/封面/演员头像始终落盘。状态/翻译/清缓存：javdb.com/javdb-cookie/status
 #!author=Muse
 #!icon=https://raw.githubusercontent.com/Loon0x00/loon/main/icon.png
 #!homepage=https://javdb.com/javdb-cookie/status
@@ -10,18 +10,17 @@
 # ★ 部署：覆盖同名 Senplayer-AVScrape.js；v4.8.5 新增 [Argument] 开关，需删旧插件后重新导入本 lplugin。
 # ★ 插件设置开关：
 #   - 翻译开关（默认开）：开=自动翻译标题/简介为简体中文；关=保留原文不上传。
-#   - 预览剧照落盘（默认开）：开=预览剧照落盘到 SenPlayer；关=剧照不落盘、每次浏览重新回图省空间。
-#     只影响详情页预览剧照；竖版海报/横版封面/演员头像始终落盘。切换即时生效（建议清一次 SenPlayer 图片缓存再实测）。
+#   - 艺术图落盘（默认开）：开=预览图落盘到 SenPlayer；关=剧照不落盘、每次浏览重新回图省空间。
+#     只影响详情页预览剧照；竖版海报/横版封面/演员头像始终落盘。
 # ★ 手动匹配：媒体库选中番号视频 → 手动匹配 → 名称填番号 → 搜索，即可用 MetaTube 重新刮削；非番号片名不变。
 # ★ 状态/清缓存/一键补翻：https://javdb.com/javdb-cookie/status
-#   配置与自建后端见《Senplayer-AVScrape.md》。
 # ★ 关键前提：[MITM] hostname 必须包含刮削节点，否则 LOON 不解密 HTTPS，脚本读不到请求体。
 #   已内置 *.senmuse.com（含任意地区节点）、image.tmdb.org 与控制页域名 javdb.com。
 #   若抓包无 [AVScrape] 日志：确认已信任 LOON CA，并重新导入本插件一次。
 
 [Argument]
-translate = switch,true,tag=[开关] 翻译开关,desc=开=自动翻译标题/简介为简体中文；关=保留原文不上传
-artworkCache = switch,true,tag=[开关] 预览剧照落盘,desc=开(默认)=预览剧照落盘到 SenPlayer；关=剧照不落盘、每次浏览重新走 LOON 回图省空间。只影响详情页预览剧照，海报/横版封面/演员头像始终落盘
+translate = switch,true,tag=翻译开关,desc=开=自动翻译标题/简介为简体中文；关=保留原文不上传
+artworkCache = switch,true,tag=艺术图落盘,desc=开(默认)=预览图落盘到 SenPlayer；关=预览图不落盘、每次浏览重新走 LOON 回图省空间
 
 [Script]
 http-request ^https://[a-z0-9-]+\.senmuse\.com/api/scrape/v1/match/batch script-path=https://raw.githubusercontent.com/zhuangef/mono/refs/heads/master/Senplayer-AVScrape.js, requires-body=true, timeout=5, tag=AVScrape-Req, argument=[{translate},{artworkCache}]
