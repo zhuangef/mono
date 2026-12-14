@@ -124,16 +124,17 @@ function artworkCacheOn() {
 const INDEX_API = 'https://index-translate.bilibili.com/v1/chat/completions';
 const INDEX_MODEL = 'Index-Translate-35B-A3B';
 const INDEX_TARGET = '简体中文';       // 目标语言（写在提示词里）
-const INDEX_BATCH = 30;               // 单次请求最多文本条数（逐行锚定，不宜过大）
+const INDEX_BATCH = 15;               // 单次请求最多文本条数（逐行锚定；调小以缩短单批翻译耗时、降低超时概率）
 // DeepL（保留兼容：TRANSLATE_BACKEND='deepl' 时启用，需自己填 key）
 const DEEPL_KEY = '';                 // DeepL 明文 key：不提交公开仓库
 const DEEPL_API = 'https://api-free.deepl.com/v2/translate';
 const DEEPL_TARGET = 'ZH-HANS';       // 译文缓存 key（两个后端共用该槽位）
 const DEEPL_SOURCE = 'JA';            // DeepL 强制源语言，避免日文人名误判成中文
 const DEEPL_BATCH = 50;               // DeepL 单请求文本条数上限
-const TRANS_CONCURRENCY = 3;          // 同时发出的翻译请求数（避免被风控/限流）
+const TRANS_CONCURRENCY = 2;          // 同时发出的翻译请求数（降到 2 减轻 B站 API 排队/限流）
 const TRANS_MIN_GAP_MS = 120;         // 相邻翻译请求最小间隔
-const TRANS_TIMEOUT_MS = 30000;       // 单次翻译超时（10s 足够，失败/超时立即回退原文，不重试、不拖刮削窗口）
+const TRANS_TIMEOUT_MS = 30000;       // 刮削主链路单次翻译超时（30s；失败/超时立即回原文、不重试）
+const TRANS_TIMEOUT_RETRANS_MS = 60000; // 状态页「一键补翻」单次翻译超时（60s；不占客户端接收窗口，放宽以提升补翻成功率）
 const SHOW_DIRECTOR = false;          // 演职人员栏是否显示导演；默认关闭，只显示演员
 // ---- 演员名归一（自建别名表） ----
 // 同一演员的不同名字（曾用名/日文原名等）统一显示为自建表中的规范名（JavDB 显示名，中文名）。
@@ -231,18 +232,19 @@ function backendName() {
          b === 'deepl' ? 'DeepL' : '关闭';
 }
 // 统一入口：按后端分发；失败统一返回 null（调用方保留原文）。
-function translateTexts(texts, cb) {
+function translateTexts(texts, cb, timeoutMs) {
   const b = activeTranslateBackend();
-  if (b === 'index') return indexTranslate(texts, cb);
-  if (b === 'deepl') return deeplTranslate(texts, cb);
+  if (b === 'index') return indexTranslate(texts, cb, timeoutMs);
+  if (b === 'deepl') return deeplTranslate(texts, cb, timeoutMs);
   return cb(null);
 }
 
 // B站 Index-Translate 免费 API：OpenAI chat/completions，逐行锚定批量翻译。
 // 提示词要求「每行只输出译文、保持 N| 锚点」；解析时按 ^\s*N\| 还原顺序与行号。
 // 行数不符/缺锚点时尽力按锚点回填，实在对不上返回 null（保留原文，不阻断刮削）。
-function indexTranslate(texts, cb) {
+function indexTranslate(texts, cb, timeoutMs) {
   if (_deeplDisabled || !texts || !texts.length || typeof $httpClient === 'undefined' || typeof $httpClient.post !== 'function') return cb(null);
+  const tmo = timeoutMs || TRANS_TIMEOUT_MS;
   const lines = texts.map(function (t, i) { return (i + 1) + '| ' + String(t); }).join('\n');
   const prompt = '把下面每一行文本翻译为' + INDEX_TARGET + '。逐行对应输出，保留每行的 "N| " 编号前缀，' +
                  '每行只输出该行的译文，不要解释、不要合并行、不要改变行数。\n\n' + lines;
@@ -281,7 +283,7 @@ function indexTranslate(texts, cb) {
   const send = function () {
     attempt++;
     let done = false;
-    later(function () { if (!done) { done = true; retryOrFail(0); } }, TRANS_TIMEOUT_MS);
+    later(function () { if (!done) { done = true; retryOrFail(0); } }, tmo);
     try {
       $httpClient.post({
         url: INDEX_API,
@@ -290,7 +292,7 @@ function indexTranslate(texts, cb) {
           'User-Agent': 'Senplayer-AVScrape/4.6'
         },
         body: body,
-        timeout: TRANS_TIMEOUT_MS
+        timeout: tmo
       }, function (err, resp, data) {
         if (done) return;
         done = true;
@@ -316,9 +318,10 @@ function indexTranslate(texts, cb) {
 // ============ DeepL 翻译（TRANSLATE_BACKEND='deepl' 时兼容保留） ============
 // 单次 POST /v2/translate：texts 一批，返回同长度译文数组；失败返回 null（由调用方保留原文）。
 // 失败/超时立即返回 null（由调用方保留原文），不重试——与 Index 后端行为一致。
-function deeplTranslate(texts, cb) {
+function deeplTranslate(texts, cb, timeoutMs) {
   // 老版本内核/测试桩可能没有 post，直接跳过翻译，绝不拖慢或阻断刮削。
   if (_deeplDisabled || !texts || !texts.length || typeof $httpClient === 'undefined' || typeof $httpClient.post !== 'function') return cb(null);
+  const tmo = timeoutMs || TRANS_TIMEOUT_MS;
   const payload = { text: texts, target_lang: DEEPL_TARGET };
   if (DEEPL_SOURCE) payload.source_lang = DEEPL_SOURCE;
   const body = JSON.stringify(payload);
@@ -332,7 +335,7 @@ function deeplTranslate(texts, cb) {
   const send = function () {
     attempt++;
     let done = false;
-    later(function () { if (!done) { done = true; retryOrFail(0); } }, TRANS_TIMEOUT_MS);
+    later(function () { if (!done) { done = true; retryOrFail(0); } }, tmo);
     try {
       $httpClient.post({
         url: DEEPL_API,
@@ -342,7 +345,7 @@ function deeplTranslate(texts, cb) {
           'User-Agent': 'Senplayer-AVScrape/4.6'
         },
         body: body,
-        timeout: TRANS_TIMEOUT_MS
+        timeout: tmo
       }, function (err, resp, data) {
         if (done) return;
         done = true;
@@ -425,7 +428,7 @@ function applyTranslated(meta, list, outs) {
   meta._translated = 1;
 }
 // 批量翻译 metas（含缓存命中与本次新刮的），按批次切块、TRANS_CONCURRENCY 并发。
-function translateMetas(metas, cb) {
+function translateMetas(metas, cb, timeoutMs) {
   if (!translateEnabled() || _deeplDisabled) return cb();
   const batchSize = activeTranslateBackend() === 'deepl' ? DEEPL_BATCH : INDEX_BATCH;
   const codes = Object.keys(metas).filter(function (c) {
@@ -475,7 +478,7 @@ function translateMetas(metas, cb) {
       } catch (e) { log('translate apply error ' + e); }
       if (--left <= 0) return done();
       run();
-    });
+    }, timeoutMs);
   };
   const n = Math.min(TRANS_CONCURRENCY, chunks.length);
   for (let i = 0; i < n; i++) run();
@@ -2424,7 +2427,8 @@ function handleRetranslate() {
     if (emitted) return;
     emitted = true;
     done('补翻超时', '#e65100', '本次补翻超时，可能有条目未翻成功，稍后可再点一次重试。');
-  }, 60000);
+  }, 80000);
+  // 补翻不占用 SenPlayer 接收窗口（独立状态页、规则 timeout=90），放宽单次翻译超时到 60s 提升成功率。
   translateMetas(metas, function () {
     if (emitted) return;
     emitted = true;
@@ -2433,7 +2437,7 @@ function handleRetranslate() {
     log('retranslate done ok=' + ok + ' left=' + left);
     done('补翻完成', '#2e7d32', '成功 ' + ok + ' / ' + codes.length + ' 部' +
       (left ? '（' + left + ' 部仍失败，保留原文，稍后可再点一次）' : '，全部已写入译文缓存。'));
-  });
+  }, TRANS_TIMEOUT_RETRANS_MS);
 }
 
 migrateOldCache();
