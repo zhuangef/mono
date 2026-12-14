@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.8.5 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.8.6 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,17 +10,15 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.8.6：一键补翻体验修复——首次点「一键补翻」(无 auto)只初始化并立即返回启动页(JS 300ms 自动跳 ?auto=1)，
+//           不再在本跳同步翻译导致「点了半天不进进度页」；从第一批(auto=1)起每批完成后自动跳下一批；
+//           RETRANS_PAGE 100→10（单批更小、出结果更快、不易触发看门狗）。不用重新导入 lplugin。
 //   v4.8.5：预览剧照落盘开关移入 LOON 插件设置页原生 [Argument] switch（artworkCache，默认 true=落盘）。
 //           只控制详情页预览剧照(-pN-)：开→immutable 落盘、关→no-store 不落盘省空间；
 //           posterThumb 竖版海报 / cover 横版封面(-c) / 演员头像(-a) 始终落盘不受影响。
-//           脚本经健壮的 pluginArg() 读取（兼容 $argument 为对象/数组/标量），优先级插件开关>默认值true。
 //           lplugin 需重新导入（新增 artworkCache switch + 各规则 argument 追加第二参数）；状态页显示当前值。
 //   v4.8.4：翻译开关移入 LOON 插件设置页原生 [Argument] switch（translate，默认 true=开启）。
-//           脚本读 $argument.translate 经 activeTranslateBackend() 统一：关→off、开→用代码常量后端、
-//           未传参(未重导 lplugin)→回退常量。启动日志 translate=...(plugin/legacy)。lplugin 需重新导入（新增 [Argument] + 各规则 argument）。
-//   v4.8.3：一键补翻——重译筛选从「仅 _transFail」放宽到「所有未翻译(!_translated)」条目，
-//           刮削时关翻译(off)的条目也能开翻译后单独补翻；用 collectTranslatable 排除无内容条目。
-//           状态页「待重译」改名「待翻译」、按钮改名「一键补翻」；路径/retrans 不变，不用重新导入 lplugin。
+//           脚本读 $argument.translate 经 activeTranslateBackend() 统一：关→off、开→用代码常量后端、未传参→回退常量。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -143,7 +141,7 @@ const RETRANS_CONCURRENCY = 4;         // 补翻并发请求数（刮削 2 → �
 const RETRANS_WATCHDOG_MS = 280000;    // 补翻整体看门狗（规则 timeout=300s，留 20s 余量）
 // 「一键补翻」分批自动续传：单次脚本只处理一批(RETRANS_PAGE 部)，进度页 JS 自动请求下一批，
 //   把大任务(如 2000 部)拆成多次脚本执行，每批都在窗口内，不超时、请求数分散降低 B站限流。
-const RETRANS_PAGE = 100;              // 每批自动续传处理的影片数（2000 部 ≈ 20 批）
+const RETRANS_PAGE = 10;               // 每批自动续传处理的影片数（2000 部 ≈ 200 批；批小=单批更快出结果页、不易触发看门狗）
 const RETRANS_STATE_KEY = 'smt_v11_retrans_state'; // 补翻进度状态（小对象：roundTs/total/done/ok/fail/ts）
 const RETRANS_HTML_HEAD = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
   '<title>补翻结果</title></head><body style="font:15px -apple-system;padding:20px;line-height:1.7;max-width:680px">';
@@ -2459,13 +2457,34 @@ function handleRetranslate() {
   const auto = /(?:^|&)auto=1(?:&|$)/.test(q);
   const nextUrl = NEW_BASE + '/retrans?auto=1';
 
+  const noItemsHtml = RETRANS_HTML_HEAD +
+    '<h2 style="color:#2e7d32">没有待翻译条目</h2><p>缓存里没有未翻译的影片（都已翻译或无可翻译内容）。</p>' +
+    '<p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>';
+
   let st = storeRead(RETRANS_STATE_KEY);
-  // 首次点击 / 状态过期(24h) → 新开一轮，记录本轮待翻译总量。
-  if (!auto || !st || Date.now() - (st.ts || 0) > 86400000) {
+  const stale = !st || Date.now() - (st.ts || 0) > 86400000;
+
+  // 首次点「一键补翻」(URL 无 auto)：只初始化本轮并「立即」返回启动页，JS 300ms 后自动跳 ?auto=1。
+  //   关键：LOON 脚本必须 $done() 浏览器才收到响应。翻译是异步的，若本跳直接翻第一批，
+  //   浏览器会一直等到翻译结束才显示页面 → 用户感觉「点了没进进度页」。故本跳不翻译、立刻返回。
+  //   每次点「一键补翻」都新开一轮，符合「全部重来」语义；「继续补翻」走 auto=1 从断点续传。
+  if (!auto) {
     const all = retransCandidates(0);
-    if (!all.length) return respond(RETRANS_HTML_HEAD +
-      '<h2 style="color:#2e7d32">没有待翻译条目</h2><p>缓存里没有未翻译的影片（都已翻译或无可翻译内容）。</p>' +
-      '<p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>');
+    if (!all.length) return respond(noItemsHtml);
+    st = { roundTs: Date.now(), total: all.length, done: 0, ok: 0, fail: 0, ts: Date.now() };
+    storeWrite(RETRANS_STATE_KEY, st);
+    log('retranslate START total=' + st.total + ' page=' + RETRANS_PAGE);
+    return respond(RETRANS_HTML_HEAD +
+      '<h2 style="color:#e65100">补翻启动中…</h2>' +
+      '<p>共 <b>' + st.total + '</b> 部待翻译，每批 ' + RETRANS_PAGE + ' 部，进度页将自动逐批刷新。</p>' +
+      '<p style="color:#888;font-size:13px">若未自动跳转，请点 <a href="' + nextUrl + '">开始补翻</a>。</p>' +
+      '<script>setTimeout(function(){location.href="' + nextUrl + '"},300);</script></body></html>');
+  }
+
+  // auto=1：处理一批。state 缺失/过期(24h)（如直接点「继续补翻」但状态已失效）→ 新开一轮。
+  if (stale) {
+    const all = retransCandidates(0);
+    if (!all.length) return respond(noItemsHtml);
     st = { roundTs: Date.now(), total: all.length, done: 0, ok: 0, fail: 0, ts: Date.now() };
     storeWrite(RETRANS_STATE_KEY, st);
   }
@@ -2513,7 +2532,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.8.5 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.8.6 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
