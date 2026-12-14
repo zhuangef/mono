@@ -141,6 +141,12 @@ const TRANS_TIMEOUT_RETRANS_MS = 60000; // 状态页「一键补翻」单次翻�
 const RETRANS_BATCH = 15;              // 补翻单批文本条数（与刮削同 15：单请求小，避免 B站网关 504）
 const RETRANS_CONCURRENCY = 4;         // 补翻并发请求数（刮削 2 → 补翻 4）
 const RETRANS_WATCHDOG_MS = 280000;    // 补翻整体看门狗（规则 timeout=300s，留 20s 余量）
+// 「一键补翻」分批自动续传：单次脚本只处理一批(RETRANS_PAGE 部)，进度页 JS 自动请求下一批，
+//   把大任务(如 2000 部)拆成多次脚本执行，每批都在窗口内，不超时、请求数分散降低 B站限流。
+const RETRANS_PAGE = 100;              // 每批自动续传处理的影片数（2000 部 ≈ 20 批）
+const RETRANS_STATE_KEY = 'smt_v11_retrans_state'; // 补翻进度状态（小对象：roundTs/total/done/ok/fail/ts）
+const RETRANS_HTML_HEAD = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+  '<title>补翻结果</title></head><body style="font:15px -apple-system;padding:20px;line-height:1.7;max-width:680px">';
 const SHOW_DIRECTOR = false;          // 演职人员栏是否显示导演；默认关闭，只显示演员
 // ---- 演员名归一（自建别名表） ----
 // 同一演员的不同名字（曾用名/日文原名等）统一显示为自建表中的规范名（JavDB 显示名，中文名）。
@@ -2335,6 +2341,8 @@ function handleStatus() {
   const idx = storeRead(CACHE_INDEX_KEY) || [];
   const actorIdx = storeRead(ACTOR_INDEX_KEY) || [];
   const nCache = idx.length, nActor = actorIdx.length;
+  const rts = storeRead(RETRANS_STATE_KEY); // 未完成的补翻进度（用于「继续补翻」入口）
+  const rtsActive = rts && rts.done < rts.total && Date.now() - (rts.ts || 0) <= 86400000;
   // 统计待翻译条目数——所有未翻译且有可翻译内容的条目（含刮削时没开翻译的）
   let nRetrans = 0;
   if (translateEnabled()) idx.forEach(function (code) {
@@ -2366,9 +2374,12 @@ function handleStatus() {
     '</tbody></table>' +
     '<h3>操作</h3><p style="margin-top:8px">' +
     (translateEnabled() ? '<a href="' + NEW_BASE + '/retrans">🔁 一键补翻' + (nRetrans ? '（' + nRetrans + ' 部）' : '') + '</a>　·　' : '') +
+    (translateEnabled() && rtsActive ? '<a href="' + NEW_BASE + '/retrans?auto=1">▶ 继续补翻（' +
+      (rts.done + '/' + rts.total) + '）</a>　·　' : '') +
     '<a href="' + NEW_BASE + '/clear">🗑️ 清空缓存（强制重新刮削）</a>　·　' +
     '<a href="' + NEW_BASE + '/status">刷新状态</a></p>' +
-    (translateEnabled() ? '<p style="color:#888;font-size:13px">一键补翻：把所有未翻译的影片（刮削时关翻译的、翻译失败保留原文的）重新翻译并写入缓存，成功后下次打开即为中文，无需重新刮削。</p>' : '') +
+    (translateEnabled() ? '<p style="color:#888;font-size:13px">一键补翻：把所有未翻译的影片（刮削时关翻译的、翻译失败保留原文的）分批翻译并写入缓存，自动逐批续传直到补完，成功后下次打开即为中文，无需重新刮削。' +
+      (rtsActive ? ' <b style="color:#e65100">上次进度 ' + rts.done + '/' + rts.total + '，点「继续补翻」从断点续传。</b>' : '') + '</p>' : '') +
     '<p style="color:#888;font-size:13px">本页由 LOON 在请求阶段直接返回，不会真正访问该网站。</p>' +
     '</body></html>';
   return $done({ response: { status: 200,
@@ -2393,6 +2404,7 @@ function handleClearCache() {
   storeDelete(OLD_CACHE_KEY);
   storeDelete(OLD_ACTOR_KEY);
   storeDelete(REQ_KEY);
+  storeDelete(RETRANS_STATE_KEY); // 清缓存时一并重置补翻进度，避免残留状态指向已清空的缓存
   // 手动匹配的 伪id->番号 映射是「身份索引」，不是刮削缓存，清缓存不再删除。
   // 删掉它会让已手动匹配的影片再点开时找不到番号 -> 空壳/再次判已匹配跳过。
   // 仅清掉 request 阶段临时暂存的 items（一次性数据），保留长期映射。
@@ -2408,46 +2420,95 @@ function handleClearCache() {
       '<p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>' } });
 }
 // 一键重译——把缓存里翻译失败(_transFail)的条目重新翻译并写回。
-// 处理所有「未翻译」条目（含刮削时关翻译、翻译失败保留原文的）；成功固化译文，失败保留待下次。
-function handleRetranslate() {
-  const htmlHead = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
-    '<title>补翻结果</title></head><body style="font:15px -apple-system;padding:20px;line-height:1.7;max-width:680px">';
-  const done = function (title, color, msg) {
-    return $done({ response: { status: 200,
-      headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
-      body: htmlHead + '<h2 style="color:' + color + '">' + title + '</h2><p>' + msg + '</p>' +
-        '<p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>' } });
-  };
-  if (!translateEnabled()) return done('翻译未开启', '#c62828', '请先在 LOON 插件设置页打开「翻译」开关（或把脚本 TRANSLATE_BACKEND 改为 index/deepl）后再补翻。');
-  const idx = storeRead(CACHE_INDEX_KEY) || [];
-  const metas = {};
-  idx.forEach(function (code) {
+// 本轮补翻候选：未翻译、有可译内容、且本轮(_rtAt)未处理过的条目。
+//   失败条目也打 _rtAt，本轮不再重复（防/死循环）；下一轮重开时 roundTs 变化可再试。
+function retransCandidates(roundTs) {
+  const out = [];
+  (storeRead(CACHE_INDEX_KEY) || []).forEach(function (code) {
     const m = movieGet(code);
-    // 筛选放宽到所有「未翻译」条目——不再只认 _transFail。
-    //   刮削时翻译关闭(off)的条目既无 _translated 也无 _transFail，本次一并补翻；
-    //   同时用 collectTranslatable 排除没有可翻译字段的条目，避免统计虚高/空跑。
-    if (m && !m._translated && collectTranslatable(m).length) metas[code] = m;
+    if (m && !m._translated && collectTranslatable(m).length && m._rtAt !== roundTs) out.push(code);
   });
-  const codes = Object.keys(metas);
-  if (!codes.length) return done('没有待翻译条目', '#2e7d32', '缓存里没有未翻译的影片（都已翻译或无可翻译内容）。');
-  log('retranslate start n=' + codes.length);
+  return out;
+}
+// 补翻进度页：进度条 + 累计统计 + 自动续传（auto 时 JS 自动跳下一批）。
+function retransPage(title, color, st, batchMsg, nextUrl, auto) {
+  const pct = st.total ? Math.min(100, Math.round(st.done * 100 / st.total)) : 100;
+  const bar = '<div style="background:#eee;border-radius:6px;height:22px;margin:10px 0;overflow:hidden">' +
+    '<div style="width:' + pct + '%;background:#2e7d32;height:100%;color:#fff;text-align:center;' +
+    'font-size:13px;line-height:22px">' + pct + '%</div></div>';
+  const stat = '总进度 <b>' + st.done + ' / ' + st.total + '</b>　·　成功 ' + st.ok +
+    '　·　失败 ' + st.fail + '　·　剩余 ' + Math.max(0, st.total - st.done) + '<br>' + (batchMsg || '');
+  const nav = nextUrl
+    ? '<p><a href="' + nextUrl + '">▶ 立即继续下一批</a>　·　<a href="' + NEW_BASE + '/status">⏸ 暂停</a></p>' +
+      (auto ? '<script>setTimeout(function(){location.href="' + nextUrl + '"},1500);</script>' :
+              '<p style="color:#888;font-size:12px">点「立即继续下一批」后页面带 auto=1，将自动逐批续传直到补完。</p>')
+    : '<p><a href="' + NEW_BASE + '/status">查看状态</a></p>';
+  return RETRANS_HTML_HEAD + '<h2 style="color:' + color + '">' + title + '</h2>' + bar +
+    '<p>' + stat + '</p>' + nav + '</body></html>';
+}
+// 处理「未翻译」条目（含刮削时关翻译、翻译失败保留原文的）；分批自动续传，成功固化译文、失败保留待下轮。
+function handleRetranslate() {
+  const respond = function (html) {
+    return $done({ response: { status: 200,
+      headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }, body: html } });
+  };
+  if (!translateEnabled()) return respond(RETRANS_HTML_HEAD +
+    '<h2 style="color:#c62828">翻译未开启</h2><p>请先在 LOON 插件设置页打开「翻译」开关（或把脚本 TRANSLATE_BACKEND 改为 index/deepl）后再补翻。</p></body></html>');
+
+  const q = (reqUrl.split('?')[1] || '');
+  const auto = /(?:^|&)auto=1(?:&|$)/.test(q);
+  const nextUrl = NEW_BASE + '/retrans?auto=1';
+
+  let st = storeRead(RETRANS_STATE_KEY);
+  // 首次点击 / 状态过期(24h) → 新开一轮，记录本轮待翻译总量。
+  if (!auto || !st || Date.now() - (st.ts || 0) > 86400000) {
+    const all = retransCandidates(0);
+    if (!all.length) return respond(RETRANS_HTML_HEAD +
+      '<h2 style="color:#2e7d32">没有待翻译条目</h2><p>缓存里没有未翻译的影片（都已翻译或无可翻译内容）。</p>' +
+      '<p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>');
+    st = { roundTs: Date.now(), total: all.length, done: 0, ok: 0, fail: 0, ts: Date.now() };
+    storeWrite(RETRANS_STATE_KEY, st);
+  }
+  // 只取本批（最多 RETRANS_PAGE 部），成功/失败都打 _rtAt 标记 → 下一批跳过，本轮不重复。
+  const batchCodes = retransCandidates(st.roundTs).slice(0, RETRANS_PAGE);
+  if (!batchCodes.length) {
+    storeDelete(RETRANS_STATE_KEY);
+    return respond(RETRANS_HTML_HEAD + '<h2 style="color:#2e7d32">补翻完成</h2><p>全部 ' + st.total + ' 部已处理' +
+      (st.fail ? '，其中 ' + st.fail + ' 部失败保留原文，可再点一次「一键补翻」重试' : '，已全部写入译文缓存') +
+      '。</p><p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>');
+  }
+  const metas = {};
+  batchCodes.forEach(function (c) { const m = movieGet(c); if (m) { m._rtAt = st.roundTs; metas[c] = m; } });
+  log('retranslate batch ' + (st.done + batchCodes.length) + '/' + st.total + ' n=' + batchCodes.length);
+
   let emitted = false;
-  // 看门狗：重译涉及网络，若底层卡住也要给结果页，绝不无限挂起。
-  later(function () {
+  const finish = function (timeoutFlag) {
     if (emitted) return;
     emitted = true;
-    done('补翻超时', '#e65100', '本次补翻超时，可能有条目未翻成功，稍后可再点一次重试。');
-  }, RETRANS_WATCHDOG_MS);
-  // 补翻不占用 SenPlayer 接收窗口（独立状态页、规则 timeout=90），放宽单次翻译超时到 60s 提升成功率。
-  translateMetas(metas, function () {
-    if (emitted) return;
-    emitted = true;
-    const ok = codes.filter(function (c) { return metas[c] && metas[c]._translated; }).length;
-    const left = codes.length - ok;
-    log('retranslate done ok=' + ok + ' left=' + left);
-    done('补翻完成', '#2e7d32', '成功 ' + ok + ' / ' + codes.length + ' 部' +
-      (left ? '（' + left + ' 部仍失败，保留原文，稍后可再点一次）' : '，全部已写入译文缓存。'));
-  }, TRANS_TIMEOUT_RETRANS_MS, { batchSize: RETRANS_BATCH, concurrency: RETRANS_CONCURRENCY });
+    let bok = 0;
+    batchCodes.forEach(function (c) {
+      const m = metas[c];
+      if (m && m._translated) bok++;
+      if (m) { m._rtAt = st.roundTs; movieSet(c, m); } // 打标落盘，本轮不再重复该条
+    });
+    st.done += batchCodes.length;
+    st.ok += bok;
+    st.fail += batchCodes.length - bok;
+    st.ts = Date.now();
+    storeWrite(RETRANS_STATE_KEY, st);
+    const remain = st.total - st.done;
+    const title = remain > 0 ? (timeoutFlag ? '本批超时，已记录进度' : '补翻进度') : '补翻完成';
+    const color = remain > 0 ? '#e65100' : '#2e7d32';
+    const msg = '本批成功 ' + bok + ' / ' + batchCodes.length +
+      (remain > 0 ? '，剩 ' + remain + ' 部将在下一批继续。' : '，本轮全部处理完毕。');
+    if (remain > 0) return respond(retransPage(title, color, st, msg, nextUrl, auto));
+    storeDelete(RETRANS_STATE_KEY);
+    return respond(retransPage(title, color, st, msg, '', false));
+  };
+  // 看门狗：单批若底层卡住也要给结果页并推进进度，绝不无限挂起。
+  later(function () { finish(true); }, RETRANS_WATCHDOG_MS);
+  translateMetas(metas, function () { finish(false); },
+    TRANS_TIMEOUT_RETRANS_MS, { batchSize: RETRANS_BATCH, concurrency: RETRANS_CONCURRENCY });
 }
 
 migrateOldCache();
