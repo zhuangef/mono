@@ -135,11 +135,12 @@ const TRANS_CONCURRENCY = 2;          // 同时发出的翻译请求数（降到
 const TRANS_MIN_GAP_MS = 120;         // 相邻翻译请求最小间隔
 const TRANS_TIMEOUT_MS = 30000;       // 刮削主链路单次翻译超时（30s；失败/超时立即回原文、不重试）
 const TRANS_TIMEOUT_RETRANS_MS = 60000; // 状态页「一键补翻」单次翻译超时（60s；不占客户端接收窗口，放宽以提升补翻成功率）
-// 「一键补翻」专用吞吐：补翻不占 SenPlayer 接收窗口（独立状态页、规则 timeout=90），
-//   用大批次+高并发一次尽量补完；刮削仍用 INDEX_BATCH=15 / TRANS_CONCURRENCY=2 保客户端窗口。
-const RETRANS_BATCH = 30;              // 补翻单批文本条数（刮削 15 → 补翻 30，批次减半、吞吐翻倍）
+// 「一键补翻」专用吞吐：补翻不占 SenPlayer 接收窗口（独立状态页，需重新导入 lplugin 使 timeout=300 生效）。
+//   批次退回 15（30 条会让 35B 模型单请求超过 B站网关时限 → 504），靠并发 4 + 长窗口一次补完；
+//   刮削仍用 INDEX_BATCH=15 / TRANS_CONCURRENCY=2 / 30s 保客户端窗口。
+const RETRANS_BATCH = 15;              // 补翻单批文本条数（与刮削同 15：单请求小，避免 B站网关 504）
 const RETRANS_CONCURRENCY = 4;         // 补翻并发请求数（刮削 2 → 补翻 4）
-const RETRANS_WATCHDOG_MS = 85000;     // 补翻整体看门狗（规则 timeout=90，留 5s 余量）
+const RETRANS_WATCHDOG_MS = 280000;    // 补翻整体看门狗（规则 timeout=300s，留 20s 余量）
 const SHOW_DIRECTOR = false;          // 演职人员栏是否显示导演；默认关闭，只显示演员
 // ---- 演员名归一（自建别名表） ----
 // 同一演员的不同名字（曾用名/日文原名等）统一显示为自建表中的规范名（JavDB 显示名，中文名）。
