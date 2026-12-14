@@ -133,7 +133,7 @@ const DEEPL_SOURCE = 'JA';            // DeepL 强制源语言，避免日文人
 const DEEPL_BATCH = 50;               // DeepL 单请求文本条数上限
 const TRANS_CONCURRENCY = 3;          // 同时发出的翻译请求数（避免被风控/限流）
 const TRANS_MIN_GAP_MS = 120;         // 相邻翻译请求最小间隔
-const TRANS_TIMEOUT_MS = 10000;       // 单次翻译超时（10s 足够，失败/超时立即回退原文，不重试、不拖刮削窗口）
+const TRANS_TIMEOUT_MS = 30000;       // 单次翻译超时（10s 足够，失败/超时立即回退原文，不重试、不拖刮削窗口）
 const SHOW_DIRECTOR = false;          // 演职人员栏是否显示导演；默认关闭，只显示演员
 // ---- 演员名归一（自建别名表） ----
 // 同一演员的不同名字（曾用名/日文原名等）统一显示为自建表中的规范名（JavDB 显示名，中文名）。
