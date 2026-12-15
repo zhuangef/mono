@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.2 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.3 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,7 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.3：刮削并发 MT_CONCURRENCY 5→10（10 部一批同时刮，MetaTube 单请求慢时不再排两波，缩短首包耗时）。不用重新导入 lplugin。
 //   v4.9.2：刮削翻译并发 TRANS_CONCURRENCY 2→10（与补翻一致，刮削时翻译更快）。不用重新导入 lplugin。
 //   v4.9.1：补翻并发 RETRANS_CONCURRENCY 4→10（每批 10 部可并发一次跑完，补翻更快）。不用重新导入 lplugin。
 //   v4.9.0：翻译优化——①翻译失败加 3 分钟冷却(_transFailAt 写回分片)：冷却期内刮削重试跳过该条目，
@@ -40,7 +41,7 @@ const BACKEND_STATE_KEY = 'smt_backend_state_v1';  // 后端健康状态（持�
 // ---- 速度配置 ----
 // 每批番号的并发数：多个番号同时请求，让网络等待(约 1.8s/次)重叠，而不是一个接一个。
 //   实测公开后端并发 20 请求均无 429，故默认 5 很安全。想更稳调小(1=串行)，想更快调大(≤10)。
-const MT_CONCURRENCY = 5;
+const MT_CONCURRENCY = 10;             // 刮削并发 worker 数（10 部一批可同时刮完，避免 MetaTube 单请求慢导致排两波超时）
 // 相邻 MetaTube 请求间隔下限/抖动（防后端限流）。全局节流会把请求按此错开，不因并发打爆后端。
 //   默认 150~300ms（原 400~700ms）；若后端偶发 429/503，调大这两个值。
 const MIN_GAP_MS = 150;
@@ -2574,7 +2575,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.9.2 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.3 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
