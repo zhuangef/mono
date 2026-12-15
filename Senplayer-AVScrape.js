@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.3 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.4 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,8 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.4：别名表提前并行预取——开始刮削时即拉 actor-aliases.txt，与刮削/MetaTube、翻译重叠执行，
+//           不再等翻译完才在响应末尾串行下载(省~2s)；预取失败仍回退现拉。不用重新导入 lplugin。
 //   v4.9.3：刮削并发 MT_CONCURRENCY 5→10（10 部一批同时刮，MetaTube 单请求慢时不再排两波，缩短首包耗时）。不用重新导入 lplugin。
 //   v4.9.2：刮削翻译并发 TRANS_CONCURRENCY 2→10（与补翻一致，刮削时翻译更快）。不用重新导入 lplugin。
 //   v4.9.1：补翻并发 RETRANS_CONCURRENCY 4→10（每批 10 部可并发一次跑完，补翻更快）。不用重新导入 lplugin。
@@ -619,6 +621,31 @@ function fetchAliasTable(cb) {
   };
   tryNext();
 }
+// 别名表并行预取：刮削开始时即发起拉表（与 MetaTube 刮削/翻译重叠），
+//   避免翻译全部完成后才在响应链路末尾串行等 306KB 别名表下载。
+//   _aliasPrefetch 仅存当前脚本执行期内存：预取中的回调排队等待，完成后复用同一份文本；
+//   预取失败/未预取时 getAliasTable 回退为现拉（与原逻辑一致）。
+let _aliasPrefetch = null; // { done:bool, text:string|null, cbs:fn[] }
+function prefetchAliasTable() {
+  if (!ALIAS_ENABLED || _aliasPrefetch) return;
+  const state = storeRead(ALIAS_STATE_KEY) || {};
+  if (state.failAt && Date.now() - state.failAt < ALIAS_FAIL_RETRY_MS) return; // 节流期内不预取
+  const task = { done: false, text: null, cbs: [] };
+  _aliasPrefetch = task;
+  fetchAliasTable(function (text) {
+    task.done = true;
+    task.text = text;
+    const cbs = task.cbs; task.cbs = [];
+    cbs.forEach(function (fn) { try { fn(text); } catch (e) {} });
+  });
+}
+function getAliasTable(cb) {
+  const t = _aliasPrefetch;
+  if (!t) return fetchAliasTable(cb);
+  if (!t.done) { t.cbs.push(cb); return; }
+  if (t.text) return cb(t.text);
+  fetchAliasTable(cb); // 预取失败：现拉兜底
+}
 // 解析别名表文本 -> {名字: 规范名}；歧义名（对应多个规范名）记为 null。
 function parseAliasTable(text) {
   const map = {};
@@ -658,7 +685,7 @@ function resolveActorAliases(names, cb) {
     log('alias skip fetch (throttled) cached=' + cachedCount + ' pending=' + pending.length);
     return cb(out);
   }
-  fetchAliasTable(function (text) {
+  getAliasTable(function (text) {
     if (!text) {
       storeWrite(ALIAS_STATE_KEY, { okAt: state.okAt || 0, failAt: Date.now() });
       log('alias table unavailable, keep original names cached=' + cachedCount + ' pending=' + pending.length);
@@ -2328,6 +2355,7 @@ function handleResponse() {
 
   const fetchList = toFetch.slice();
   if (!fetchList.length) return finalize();
+  prefetchAliasTable(); // 有新片要刮时提前并行拉别名表，和刮削/翻译重叠
   let next = 0, finished = 0, doneFlag = false;
   const finishOnce = function () {
     if (doneFlag) return;
@@ -2575,7 +2603,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.9.3 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.4 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
