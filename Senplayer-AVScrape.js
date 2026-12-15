@@ -131,9 +131,9 @@ const DEEPL_API = 'https://api-free.deepl.com/v2/translate';
 const DEEPL_TARGET = 'ZH-HANS';       // 译文缓存 key（两个后端共用该槽位）
 const DEEPL_SOURCE = 'JA';            // DeepL 强制源语言，避免日文人名误判成中文
 const DEEPL_BATCH = 50;               // DeepL 单请求文本条数上限
-const TRANS_CONCURRENCY = 2;          // 同时发出的翻译请求数（降到 2 减轻 B站 API 排队/限流）
+const TRANS_CONCURRENCY = 10;          // 同时发出的翻译请求数（降到 2 减轻 B站 API 排队/限流）
 const TRANS_MIN_GAP_MS = 120;         // 相邻翻译请求最小间隔
-const TRANS_TIMEOUT_MS = 30000;       // 刮削主链路单次翻译超时（30s；失败/超时立即回原文、不重试）
+const TRANS_TIMEOUT_MS = 60000;       // 刮削主链路单次翻译超时（30s；失败/超时立即回原文、不重试）
 const TRANS_TIMEOUT_RETRANS_MS = 60000; // 状态页「一键补翻」单次翻译超时（60s；不占客户端接收窗口，放宽以提升补翻成功率）
 // 「一键补翻」专用吞吐：补翻不占 SenPlayer 接收窗口（独立状态页，需重新导入 lplugin 使 timeout=300 生效）。
 //   批次退回 15（30 条会让 35B 模型单请求超过 B站网关时限 → 504），靠并发 4 + 长窗口一次补完；
