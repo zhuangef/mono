@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.7 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.8 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,9 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.8：修分类标签未翻译残留——模型把含内部分隔符的标签拆成多项(如 パンスト・タイツ→连裤袜•紧身裤)时，
+//           原逻辑拆分数量不符→回退原文但仍标 _translated=1，导致缓存显示已翻译、SenPlayer 里分类却是日文；
+//           改为数量不符也采纳译文拆分结果；并对存量脏缓存(已翻译但分类含假名)自动只重翻分类行。不用重新导入 lplugin。
 //   v4.9.7：取消字符预算限制，改为 INDEX_BATCH 15→6（合并分类后每部 3 条 → 约 2 部/请求，单请求 ~800 字符），
 //           刮削侧用更小批次避免 B站 504。不用重新导入 lplugin。
 //   v4.9.6：翻译分块加字符预算(TRANS_CHUNK_CHARS=800)——合并分类后仅按条目数分组会把 5 部片(≈2200 字符)
@@ -415,14 +418,27 @@ function flattenSummary(s) {
 //     （一条多行文本会被当成多条、导致译文错位/丢失）。
 //   · categories 合并为一行（• 分隔）—— 减少每部片条目数，让一个 chunk 能装多部片，
 //     翻译请求数下降（翻译后按分隔符拆回原数组）。
+// 已标记翻译(_translated=1) 但分类标签仍含日文假名的存量脏缓存：
+//   早期拆分数量不符时回退保留原文标签却仍被标记已翻译 → 补翻/刮削都不会再处理。
+//   检测到后重新纳入翻译（只重翻分类行，不重复送中文标题/简介）。
+function hasUntranslatedCats(meta) {
+  if (!meta || !Array.isArray(meta.categories)) return false;
+  return meta.categories.some(function (g) {
+    return /[\u3040-\u30ff]/.test(String(g == null ? '' : g));
+  });
+}
 function collectTranslatable(meta) {
   const out = [];
   const add = function (key, idx, val) {
     const s = String(val == null ? '' : val).trim();
     if (s) out.push({ key: key, idx: idx, text: s });
   };
-  add('title', -1, meta.title);
-  add('summary', -1, flattenSummary(meta.summary));
+  // 存量脏缓存（已翻译但分类残留日文）只补翻分类行，title/summary 已是中文不再送翻。
+  const onlyCats = !!meta._translated && hasUntranslatedCats(meta);
+  if (!onlyCats) {
+    add('title', -1, meta.title);
+    add('summary', -1, flattenSummary(meta.summary));
+  }
   // 分类标签合并成一行（• 分隔）翻译：每部片待译条目从 ~10 条降到 3 条，
   //   一个 chunk 可装多部片，减少翻译请求数（避免 10 部各发 1 个请求超过并发上限被拆波）。
   const cats = (meta.categories || []).map(function (g) {
@@ -431,16 +447,21 @@ function collectTranslatable(meta) {
   if (cats.length) out.push({ key: 'categories', idx: -1, text: cats.join('•'), parts: cats.length });
   return out;
 }
-// 把合并翻译后的分类行拆回数组：按分隔符拆分，数量与原文一致才采用；
-//   模型偶发把 • 改写成顿号/逗号时再宽容尝试一次，仍不一致返回 null（调用方保留原文）。
+// 把合并翻译后的分类行拆回数组：按分隔符拆分，优先返回数量与原文一致的结果
+//   （模型偶发把 • 改写成顿号/逗号时宽容再试一次）；数量都不符时返回首次拆分结果
+//   （绝不能返回 null 回退原文：模型会把含内部分隔符的标签拆成两项，
+//    如「パンスト・タイツ」→「连裤袜•紧身裤」，回退原文会导致分类永久残留日文）。
 function splitCategoryLine(s, expected) {
   const seps = [/\s*[•・·･●▪]\s*/, /\s*[、，,]\s*/];
+  let loose = null;
   for (let i = 0; i < seps.length; i++) {
     const parts = String(s == null ? '' : s).split(seps[i])
       .map(function (x) { return x.trim(); }).filter(Boolean);
+    if (!parts.length) continue;
     if (parts.length === expected) return parts;
+    if (!loose) loose = parts;
   }
-  return null;
+  return loose;
 }
 // 译文直接固化到 meta 主字段（缓存只保留译文，不再另存原文+译文两份）。
 //   - 写回后删除 _i18n，并标记 _translated=1，避免缓存命中时被重复翻译。
@@ -451,14 +472,19 @@ function applyTranslated(meta, list, outs) {
     const t = String(outs[i] == null ? '' : outs[i]).trim() || x.text;
     if (x.key === 'categories') {
       if (!Array.isArray(meta.categories)) meta.categories = [];
-      // 合并行翻译结果拆回原数组，逐个替换非空项；拆分数量不符则保留原标签不改写。
-      const parts = splitCategoryLine(t, x.parts || meta.categories.length);
-      if (parts) {
+      const expected = x.parts || meta.categories.length;
+      const parts = splitCategoryLine(t, expected);
+      if (parts && parts.length === expected) {
+        // 数量一致：逐个替换原非空项（保序、保留数组空项结构）。
         let pi = 0;
         for (let j = 0; j < meta.categories.length; j++) {
           const orig = String(meta.categories[j] == null ? '' : meta.categories[j]).trim();
           if (orig) meta.categories[j] = parts[pi++];
         }
+      } else if (parts && parts.length && t !== x.text) {
+        // 数量不符（模型拆分/合并了标签）：直接用译文项替换整个数组。
+        //   回退原文会让该片显示未翻译，且随后 _translated=1 使补翻也不会再处理。
+        meta.categories = parts;
       }
     } else if (x.key === 'actors') {
       // 兼容旧调用（现已不收集 actors）：演员名保持原名，不写入译文。
@@ -488,7 +514,8 @@ function translateMetas(metas, cb, timeoutMs, opts) {
     const m = metas[c];
     // 跳过已固化译文的条目（_translated）。旧缓存虽带 _i18n 但主字段仍是
     //   原文，需重新翻译一次把译文固化到主字段并删除 _i18n（顺带补上 summary 译文）。
-    if (!m || m._translated) return false;
+    //   例外：已标记已翻译但分类仍残留日文（历史拆分回退）的脏缓存要重新纳入，只重翻分类行。
+    if (!m || (m._translated && !hasUntranslatedCats(m))) return false;
     // 失败冷却期内跳过：避免某条目稳定 504 时，每次 match/batch 重试都再等超时。
     if (!ignoreFailCooldown && transFailCooling(m, now)) return false;
     return true;
@@ -2512,7 +2539,7 @@ function retransCandidates(roundTs) {
   const out = [];
   (storeRead(CACHE_INDEX_KEY) || []).forEach(function (code) {
     const m = movieGet(code);
-    if (m && !m._translated && collectTranslatable(m).length && m._rtAt !== roundTs) out.push(code);
+    if (m && (!m._translated || hasUntranslatedCats(m)) && collectTranslatable(m).length && m._rtAt !== roundTs) out.push(code);
   });
   return out;
 }
@@ -2635,7 +2662,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.9.7 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.8 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
