@@ -139,7 +139,7 @@ const TRANS_TIMEOUT_RETRANS_MS = 60000; // 状态页「一键补翻」单次翻�
 //   批次退回 15（30 条会让 35B 模型单请求超过 B站网关时限 → 504），靠并发 4 + 长窗口一次补完；
 //   刮削仍用 INDEX_BATCH=15 / TRANS_CONCURRENCY=2 / 30s 保客户端窗口。
 const RETRANS_BATCH = 15;              // 补翻单批文本条数（与刮削同 15：单请求小，避免 B站网关 504）
-const RETRANS_CONCURRENCY = 4;         // 补翻并发请求数（刮削 2 → 补翻 4）
+const RETRANS_CONCURRENCY = 10;         // 补翻并发请求数（刮削 2 → 补翻 4）
 const RETRANS_WATCHDOG_MS = 280000;    // 补翻整体看门狗（规则 timeout=300s，留 20s 余量）
 // 「一键补翻」分批自动续传：单次脚本只处理一批(RETRANS_PAGE 部)，进度页 JS 自动请求下一批，
 //   把大任务(如 2000 部)拆成多次脚本执行，每批都在窗口内，不超时、请求数分散降低 B站限流。
