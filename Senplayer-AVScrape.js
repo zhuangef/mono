@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.8.9 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.0 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,17 +10,15 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.0：翻译优化——①翻译失败加 3 分钟冷却(_transFailAt 写回分片)：冷却期内刮削重试跳过该条目，
+//           避免稳定 504 的片让每次 match/batch 都卡到超时、引发 SenPlayer 重试/显示失败；
+//           手动「一键补翻」无视冷却可随时重试，成功后清冷却标记。②片商(studio)/系列(series)不再翻译，保留原名。
+//           不用重新导入 lplugin。
 //   v4.8.9：代码审计修复4项——①演员头像请求纳入全局节流(GET 共享 _lastReqAt)，避免一部片十几个演员瞬间并发打爆后端；
 //           ②429 不再当后端故障冷却10min(移出 isBackendFailure)，改为换后端分散、全429才交上层兜底；
 //           ③全后端冷却时只探测最早到期的一个，让冷却真正生效(不再全量逐个试抵消冷却)；
 //           ④清理死代码：翻译 retry 遗留的 attempt、写了从不读的 _transFail 标记。不用重新导入 lplugin。
 //   v4.8.8：补翻完成时清理各影片分片里的 _rtAt 标记（只删标记、保留 ts），缓存不再残留本轮痕迹。
-//   v4.8.7：一键补翻首次点击直接返回 0% 进度页（去掉「启动中」中间页），JS 自动跳第一批；
-//           去掉冗余的「立即继续下一批」按钮（全程自动续传，仅保留「暂停」入口）。不用重新导入 lplugin。
-//   v4.8.6：首次点「一键补翻」不再在本跳同步翻译导致「点了半天不进进度页」；从第一批(auto=1)起每批完成后自动跳下一批；
-//           RETRANS_PAGE 100→10（单批更小、出结果更快、不易触发看门狗）。
-//   v4.8.4：翻译开关移入 LOON 插件设置页原生 [Argument] switch（translate，默认 true=开启）。
-//           脚本读 $argument.translate 经 activeTranslateBackend() 统一：关→off、开→用代码常量后端、未传参→回退常量。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
 
 // ==================== 用户配置区（一般无需改动） ====================
@@ -48,13 +46,13 @@ const GAP_JITTER_MS = 150;
 // ---- 翻译（DeepL / 新增 B站 Index-Translate 免费 API） ----
 // TRANSLATE_BACKEND：'index'=B站免费API(默认) / 'deepl'=DeepL / 'off'=关闭。
 //   'off' 时不向任何第三方上传文本；未翻译过的条目保留原文。
-// - 把 MetaTube 返回的日文 标题 / 片商·系列 / 类别标签 / 简介正文 翻成简体中文（演员/导演名保留原名）。
+// - 把 MetaTube 返回的日文 标题 / 类别标签 / 简介正文 翻成简体中文（演员/导演/片商/系列保留原名）。
 // - 译文直接固化到 meta 主字段，缓存只保留译文（不再原文+译文双份）；同一部片只翻一次，
-//   失败保留原文不阻断。旧缓存带 _i18n 者下次刮削自动迁移为只留译文。
+//   失败保留原文不阻断，并记 3 分钟失败冷却（期间刮削不重试，避免反复卡超时）。
 // B站 Index-Translate（https://github.com/bilibili/Index-Translate）：
 //   免费公网、免 key、OpenAI 兼容；35B-A3B 旗舰，覆盖 150 语种含日语。
 //   端点 chat/completions；用「N| 逐行锚定」提示词一次翻多条并精确对齐。
-//   注意：这是公网第三方服务，开启后会把公开元数据(番号/片商/演员等)上传。
+//   注意：这是公网第三方服务，开启后会把待译文本（标题/类别/简介）上传。
 const TRANSLATE_BACKEND = 'index';    // 'index' | 'deepl' | 'off'（代码默认/兜底后端）
 // 翻译开关可在 LOON 插件设置页用原生 [Argument] switch 控制（translate，默认 true=开启）。
 //   为避免「二态开关」与「三态常量」冲突，统一走 activeTranslateBackend：
@@ -131,15 +129,16 @@ const DEEPL_API = 'https://api-free.deepl.com/v2/translate';
 const DEEPL_TARGET = 'ZH-HANS';       // 译文缓存 key（两个后端共用该槽位）
 const DEEPL_SOURCE = 'JA';            // DeepL 强制源语言，避免日文人名误判成中文
 const DEEPL_BATCH = 50;               // DeepL 单请求文本条数上限
-const TRANS_CONCURRENCY = 10;          // 同时发出的翻译请求数（降到 2 减轻 B站 API 排队/限流）
+const TRANS_CONCURRENCY = 2;          // 同时发出的翻译请求数（降到 2 减轻 B站 API 排队/限流）
 const TRANS_MIN_GAP_MS = 120;         // 相邻翻译请求最小间隔
-const TRANS_TIMEOUT_MS = 60000;       // 刮削主链路单次翻译超时（30s；失败/超时立即回原文、不重试）
+const TRANS_TIMEOUT_MS = 30000;       // 刮削主链路单次翻译超时（30s；失败/超时立即回原文、不重试）
+const TRANS_FAIL_COOLDOWN_MS = 3 * 60 * 1000; // 翻译失败冷却 3 分钟：期间刮削重试跳过该条目，避免同一失败片反复卡超时
 const TRANS_TIMEOUT_RETRANS_MS = 60000; // 状态页「一键补翻」单次翻译超时（60s；不占客户端接收窗口，放宽以提升补翻成功率）
 // 「一键补翻」专用吞吐：补翻不占 SenPlayer 接收窗口（独立状态页，需重新导入 lplugin 使 timeout=300 生效）。
 //   批次退回 15（30 条会让 35B 模型单请求超过 B站网关时限 → 504），靠并发 4 + 长窗口一次补完；
 //   刮削仍用 INDEX_BATCH=15 / TRANS_CONCURRENCY=2 / 30s 保客户端窗口。
 const RETRANS_BATCH = 15;              // 补翻单批文本条数（与刮削同 15：单请求小，避免 B站网关 504）
-const RETRANS_CONCURRENCY = 10;         // 补翻并发请求数（刮削 2 → 补翻 4）
+const RETRANS_CONCURRENCY = 4;         // 补翻并发请求数（刮削 2 → 补翻 4）
 const RETRANS_WATCHDOG_MS = 280000;    // 补翻整体看门狗（规则 timeout=300s，留 20s 余量）
 // 「一键补翻」分批自动续传：单次脚本只处理一批(RETRANS_PAGE 部)，进度页 JS 自动请求下一批，
 //   把大任务(如 2000 部)拆成多次脚本执行，每批都在窗口内，不超时、请求数分散降低 B站限流。
@@ -402,6 +401,7 @@ function flattenSummary(s) {
 // 从 meta 收集需要翻译的短文本，保留位置以便回填。
 //   · 移除 director / actors —— 这两类译文在 buildEntity 里从未被读取（演员栏/导演栏
 //     按历史设计保留原名），送去翻译只是白上传+耗额度，故不再收集。
+//   · 移除 studio / series —— 片商与系列保留原名，不再翻译（减少上传与耗时）。
 //   · 新增 summary（简介正文）—— 先压成单行，避免内嵌换行破坏 index 的「N| 逐行锚定」
 //     （一条多行文本会被当成多条、导致译文错位/丢失）。
 function collectTranslatable(meta) {
@@ -411,8 +411,6 @@ function collectTranslatable(meta) {
     if (s) out.push({ key: key, idx: idx, text: s });
   };
   add('title', -1, meta.title);
-  add('studio', -1, meta.studio);
-  add('series', -1, meta.series);
   add('summary', -1, flattenSummary(meta.summary));
   (meta.categories || []).forEach(function (g, i) { add('categories', i, g); });
   return out;
@@ -430,11 +428,16 @@ function applyTranslated(meta, list, outs) {
     } else if (x.key === 'actors') {
       // 兼容旧调用（现已不收集 actors）：演员名保持原名，不写入译文。
     } else {
-      meta[x.key] = t; // title / studio / series / summary
+      meta[x.key] = t; // title / summary
     }
   });
   if (meta._i18n) delete meta._i18n;
+  if (meta._transFailAt) delete meta._transFailAt; // 翻译成功：清掉失败冷却标记
   meta._translated = 1;
+}
+// 翻译失败冷却判定：失败后 TRANS_FAIL_COOLDOWN_MS 内不再重试（由 translateMetas 过滤）。
+function transFailCooling(m, now) {
+  return !!(m && m._transFailAt && (now - m._transFailAt) < TRANS_FAIL_COOLDOWN_MS);
 }
 // 批量翻译 metas（含缓存命中与本次新刮的），按批次切块、TRANS_CONCURRENCY 并发。
 function translateMetas(metas, cb, timeoutMs, opts) {
@@ -444,11 +447,16 @@ function translateMetas(metas, cb, timeoutMs, opts) {
   //   刮削不传，仍用 INDEX_BATCH / TRANS_CONCURRENCY 保客户端接收窗口。
   const batchSize = opts.batchSize || (activeTranslateBackend() === 'deepl' ? DEEPL_BATCH : INDEX_BATCH);
   const concurrency = opts.concurrency || TRANS_CONCURRENCY;
+  const now = Date.now();
+  const ignoreFailCooldown = !!opts.ignoreFailCooldown; // 手动补翻无视冷却，随时可重试
   const codes = Object.keys(metas).filter(function (c) {
     const m = metas[c];
-    // 只跳过已固化译文的条目（_translated）。旧缓存虽带 _i18n 但主字段仍是
+    // 跳过已固化译文的条目（_translated）。旧缓存虽带 _i18n 但主字段仍是
     //   原文，需重新翻译一次把译文固化到主字段并删除 _i18n（顺带补上 summary 译文）。
-    return m && !m._translated;
+    if (!m || m._translated) return false;
+    // 失败冷却期内跳过：避免某条目稳定 504 时，每次 match/batch 重试都再等超时。
+    if (!ignoreFailCooldown && transFailCooling(m, now)) return false;
+    return true;
   });
   if (!codes.length) return cb();
   const entries = [];
@@ -481,8 +489,15 @@ function translateMetas(metas, cb, timeoutMs, opts) {
             movieSet(e.code, metas[e.code]); // 译文随分片缓存，下次刮削零请求
           });
         } else {
-          // 失败保留原文；条目本身未写 _translated，补翻候选(!_translated)自然会再次纳入。
-          log('translate skip for ' + chunk.length + ' movies (keep original)');
+          // 失败保留原文，并记失败冷却时间戳（写回分片）：冷却期内刮削不再重试该条目，
+          //   避免同一失败片每次都卡到超时；冷却后可再试，手动「一键补翻」无视冷却。
+          const failAt = Date.now();
+          chunk.forEach(function (e) {
+            const m = metas[e.code];
+            if (m) { m._transFailAt = failAt; movieSet(e.code, m); }
+          });
+          log('translate skip for ' + chunk.length + ' movies (keep original, cooldown ' +
+              Math.round(TRANS_FAIL_COOLDOWN_MS / 60000) + 'min)');
         }
       } catch (e) { log('translate apply error ' + e); }
       if (--left <= 0) return done();
@@ -2367,7 +2382,7 @@ function handleStatus() {
     statusRow('搜索源', MT_FALLBACK ? (MT_PROVIDER || '服务端默认（跨源优先级）') : (MT_PROVIDER || '指定源未设置')) +
     statusRow('演员头像', MT_ACTOR_AVATAR ? '开启' : '关闭') +
     statusRow('演员名归一', ALIAS_ENABLED ? '开启（自建别名表，JavDB 显示名）' : '关闭') +
-    statusRow('翻译', (!translateEnabled() ? '关闭' : _deeplDisabled ? '已停用（失败）' : '开启 → ' + backendName() + '（标题/片商/系列/类别/简介正文 → ' + DEEPL_TARGET + '）') +
+    statusRow('翻译', (!translateEnabled() ? '关闭' : _deeplDisabled ? '已停用（失败）' : '开启 → ' + backendName() + '（标题/类别/简介正文 → ' + DEEPL_TARGET + '）') +
       '　<span style="color:#888;font-size:12px">（' + (pluginTranslateArgAvailable() ? '插件设置开关' : '代码常量') + '）</span>') +
     statusRow('待翻译', !translateEnabled() ? '—（翻译关闭）' :
       (nRetrans ? '<b style="color:#e65100">' + nRetrans + ' 部</b>' : '无')) +
@@ -2552,12 +2567,12 @@ function handleRetranslate() {
   // 看门狗：单批若底层卡住也要给结果页并推进进度，绝不无限挂起。
   later(function () { finish(true); }, RETRANS_WATCHDOG_MS);
   translateMetas(metas, function () { finish(false); },
-    TRANS_TIMEOUT_RETRANS_MS, { batchSize: RETRANS_BATCH, concurrency: RETRANS_CONCURRENCY });
+    TRANS_TIMEOUT_RETRANS_MS, { batchSize: RETRANS_BATCH, concurrency: RETRANS_CONCURRENCY, ignoreFailCooldown: true });
 }
 
 migrateOldCache();
 
-log('v4.8.9 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
