@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.8.8 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.8.9 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,13 +10,15 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.8.9：代码审计修复4项——①演员头像请求纳入全局节流(GET 共享 _lastReqAt)，避免一部片十几个演员瞬间并发打爆后端；
+//           ②429 不再当后端故障冷却10min(移出 isBackendFailure)，改为换后端分散、全429才交上层兜底；
+//           ③全后端冷却时只探测最早到期的一个，让冷却真正生效(不再全量逐个试抵消冷却)；
+//           ④清理死代码：翻译 retry 遗留的 attempt、写了从不读的 _transFail 标记。不用重新导入 lplugin。
 //   v4.8.8：补翻完成时清理各影片分片里的 _rtAt 标记（只删标记、保留 ts），缓存不再残留本轮痕迹。
 //   v4.8.7：一键补翻首次点击直接返回 0% 进度页（去掉「启动中」中间页），JS 自动跳第一批；
 //           去掉冗余的「立即继续下一批」按钮（全程自动续传，仅保留「暂停」入口）。不用重新导入 lplugin。
 //   v4.8.6：首次点「一键补翻」不再在本跳同步翻译导致「点了半天不进进度页」；从第一批(auto=1)起每批完成后自动跳下一批；
 //           RETRANS_PAGE 100→10（单批更小、出结果更快、不易触发看门狗）。
-//   v4.8.5：预览剧照落盘开关移入 LOON 插件设置页原生 [Argument] switch（artworkCache，默认 true=落盘）。
-//           只控制详情页预览剧照(-pN-)：开→immutable 落盘、关→no-store 不落盘省空间。lplugin 需重新导入。
 //   v4.8.4：翻译开关移入 LOON 插件设置页原生 [Argument] switch（translate，默认 true=开启）。
 //           脚本读 $argument.translate 经 activeTranslateBackend() 统一：关→off、开→用代码常量后端、未传参→回退常量。
 //   配置与自建后端见《Senplayer-AVScrape.md》。
@@ -264,7 +266,7 @@ function indexTranslate(texts, cb, timeoutMs) {
     temperature: 0,
     messages: [{ role: 'user', content: prompt }]
   });
-  let attempt = 0, settled = false;
+  let settled = false;
   const finish = function (out) { if (settled) return; settled = true; cb(out); };
   // 失败/超时立即回退原文，不重试——避免 status=0 时重试叠加超时拖过客户端接收窗口。
   const retryOrFail = function (status) {
@@ -291,7 +293,6 @@ function indexTranslate(texts, cb, timeoutMs) {
     return outs;
   };
   const send = function () {
-    attempt++;
     let done = false;
     later(function () { if (!done) { done = true; retryOrFail(0); } }, tmo);
     try {
@@ -335,7 +336,7 @@ function deeplTranslate(texts, cb, timeoutMs) {
   const payload = { text: texts, target_lang: DEEPL_TARGET };
   if (DEEPL_SOURCE) payload.source_lang = DEEPL_SOURCE;
   const body = JSON.stringify(payload);
-  let attempt = 0, settled = false;
+  let settled = false;
   const finish = function (out) { if (settled) return; settled = true; cb(out); };
   // 失败/超时立即回退原文，不重试——避免重试叠加超时拖过客户端接收窗口。
   const retryOrFail = function (status) {
@@ -343,7 +344,6 @@ function deeplTranslate(texts, cb, timeoutMs) {
     finish(null);
   };
   const send = function () {
-    attempt++;
     let done = false;
     later(function () { if (!done) { done = true; retryOrFail(0); } }, tmo);
     try {
@@ -434,7 +434,6 @@ function applyTranslated(meta, list, outs) {
     }
   });
   if (meta._i18n) delete meta._i18n;
-  if (meta._transFail) delete meta._transFail; // 翻译成功后清除失败标记
   meta._translated = 1;
 }
 // 批量翻译 metas（含缓存命中与本次新刮的），按批次切块、TRANS_CONCURRENCY 并发。
@@ -482,12 +481,8 @@ function translateMetas(metas, cb, timeoutMs, opts) {
             movieSet(e.code, metas[e.code]); // 译文随分片缓存，下次刮削零请求
           });
         } else {
+          // 失败保留原文；条目本身未写 _translated，补翻候选(!_translated)自然会再次纳入。
           log('translate skip for ' + chunk.length + ' movies (keep original)');
-          // 翻译失败条目打 _transFail 标记并写回缓存，供状态页统计「待重译」与一键重译。
-          chunk.forEach(function (e) {
-            const m = metas[e.code];
-            if (m) { m._transFail = 1; movieSet(e.code, m); }
-          });
         }
       } catch (e) { log('translate apply error ' + e); }
       if (--left <= 0) return done();
@@ -509,7 +504,9 @@ function backendAvailable(cfg, st, now) {
   const rec = st[cfg.server];
   return !(rec && rec.failUntil && now < rec.failUntil);
 }
-// 返回按优先级排序的可用后端数组；全部冷却中时按「最早可重试」排序兜底。
+// 返回按优先级排序的可用后端数组；全部冷却中时只返回「最早可重试」的一个做低频探测。
+//   旧版全挂时把冷却后端全return「逐个都试」，等于绕过冷却、两套逻辑相互抵消；
+//   现只试最早到期的一个，既保留恢复兜底，又让 10min 冷却真正生效。
 function availableBackends() {
   const st = backendState(), now = Date.now();
   const ok = [], cooling = [];
@@ -519,7 +516,7 @@ function availableBackends() {
   });
   if (ok.length) return ok;
   cooling.sort(function (a, b) { return a.until - b.until; });
-  return cooling.map(function (x) { return x.cfg; }); // 全挂时也逐个试一遍
+  return cooling.length ? [cooling[0].cfg] : []; // 只探测最早到期的一个
 }
 function markBackendFail(server) {
   const st = backendState();
@@ -841,18 +838,25 @@ function httpJSON(cfg, path, cb, extraTimeout) {
     });
   } catch (e) { finish(0, null); }
 }
-// 某状态是否代表「后端故障」（需要切换）。404 是番号没收录，不算故障。
+// 某状态是否代表「后端故障」（需要冷却切换）。404=番号没收录、429=限流，都不算故障。
+//   429 若误判为故障会冷却后端 10min——批处理并发偶尔撞限流就把整个后端打入冷宫，故排除。
 function isBackendFailure(status) {
-  return status === 0 || status === 401 || status === 403 || status === 429 || status === 503 || (status >= 500);
+  return status === 0 || status === 401 || status === 403 || status === 503 || (status >= 500);
 }
-// 带故障切换的请求：可用后端挨个试，遇到「后端故障」标记冷却并换下一个重试。
+// 带故障切换的请求：可用后端挨个试；真故障才冷却切换，429 只换后端不冷却。
 function doRequest(path, cb, extraTimeout) {
   const list = availableBackends();
-  let idx = 0;
+  let idx = 0, lastStatus = 0, lastObj = null;
   const tryNext = function () {
-    if (idx >= list.length) return cb(0, null); // 全部后端都失败
+    if (idx >= list.length) return cb(lastStatus, lastObj); // 全部后端试完，交上层决定兜底
     const cfg = list[idx++];
     httpJSON(cfg, path, function (status, obj) {
+      if (status === 429) {
+        // 限流不是故障：不冷却本后端，换下一个后端分散请求；都 429 则把 429 交上层走兜底。
+        log('backend 429 rate-limited (no cooldown) -> try next (' + idx + '/' + list.length + ')');
+        lastStatus = 429; lastObj = obj;
+        return tryNext();
+      }
       if (isBackendFailure(status)) {
         markBackendFail(cfg.server);
         log('backend switch -> try next (' + idx + '/' + list.length + ')');
@@ -873,9 +877,15 @@ function getJSON(path, cb) {
   _lastReqAt = slot;
   later(fire, slot - now);
 }
-// 轻量 JSON GET（演员头像用）：不占用影片请求的节流时隙，带超时兜底与故障切换。
+// JSON GET（演员头像用）：纳入全局节流（与影片请求共享 _lastReqAt 游标），
+//   避免一部片十几个演员头像瞬间并发全砸同一后端触发 429；头像优先级低，排在节流队列后段即可。
 function getActorJSON(path, cb) {
-  doRequest(path, cb, 3000);
+  const fire = function () { doRequest(path, cb, 3000); };
+  const now = Date.now();
+  const gap = MIN_GAP_MS + Math.floor(Math.random() * GAP_JITTER_MS);
+  const slot = Math.max(now, _lastReqAt) + gap;
+  _lastReqAt = slot;
+  later(fire, slot - now);
 }
 
 // ---------- 图片防盗链/竖版海报修正 ----------
@@ -2417,7 +2427,7 @@ function handleClearCache() {
       '<p style="color:#888;font-size:13px">手动匹配的身份映射已保留（不再随缓存清除），已手动匹配的影片不会被清空。</p>' +
       '<p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>' } });
 }
-// 一键重译——把缓存里翻译失败(_transFail)的条目重新翻译并写回。
+// 一键补翻——把缓存里未翻译(!_translated)的条目重新翻译并写回。
 // 本轮补翻候选：未翻译、有可译内容、且本轮(_rtAt)未处理过的条目。
 //   失败条目也打 _rtAt，本轮不再重复（防/死循环）；下一轮重开时 roundTs 变化可再试。
 function retransCandidates(roundTs) {
@@ -2547,7 +2557,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.8.8 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.8.9 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
