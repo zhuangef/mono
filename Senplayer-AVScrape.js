@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.8.7 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.8.8 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,7 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.8.8：补翻完成时清理各影片分片里的 _rtAt 标记（只删标记、保留 ts），缓存不再残留本轮痕迹。
 //   v4.8.7：一键补翻首次点击直接返回 0% 进度页（去掉「启动中」中间页），JS 自动跳第一批；
 //           去掉冗余的「立即继续下一批」按钮（全程自动续传，仅保留「暂停」入口）。不用重新导入 lplugin。
 //   v4.8.6：首次点「一键补翻」不再在本跳同步翻译导致「点了半天不进进度页」；从第一批(auto=1)起每批完成后自动跳下一批；
@@ -2427,6 +2428,23 @@ function retransCandidates(roundTs) {
   });
   return out;
 }
+// 补翻完成后清理各分片里的 _rtAt 标记（本轮痕迹，无需长期保留）。
+//   只删标记、保留原 ts，不重建索引。清掉后下次「一键补翻」仍凭 _translated 判断：
+//   成功条目靠 _translated=1 永久排除，失败条目无此标记天然仍是下一轮候选。
+function clearRtAtMarks() {
+  let n = 0;
+  (storeRead(CACHE_INDEX_KEY) || []).forEach(function (code) {
+    const key = CACHE_PREFIX + code;
+    const rec = storeRead(key);
+    if (rec && rec.meta && typeof rec.meta._rtAt !== 'undefined') {
+      delete rec.meta._rtAt;
+      storeWrite(key, rec); // 保留原 ts，仅去标记
+      n++;
+    }
+  });
+  log('retranslate cleanup: cleared _rtAt on ' + n + ' shards');
+  return n;
+}
 // 补翻进度页：进度条 + 累计统计 + 自动续传（有 nextUrl 时 JS 自动跳下一批，并留「暂停」入口）。
 function retransPage(title, color, st, batchMsg, nextUrl) {
   const pct = st.total ? Math.min(100, Math.round(st.done * 100 / st.total)) : 100;
@@ -2486,6 +2504,7 @@ function handleRetranslate() {
   // 只取本批（最多 RETRANS_PAGE 部），成功/失败都打 _rtAt 标记 → 下一批跳过，本轮不重复。
   const batchCodes = retransCandidates(st.roundTs).slice(0, RETRANS_PAGE);
   if (!batchCodes.length) {
+    clearRtAtMarks(); // 补翻完成：清掉各分片的 _rtAt 痕迹
     storeDelete(RETRANS_STATE_KEY);
     return respond(RETRANS_HTML_HEAD + '<h2 style="color:#2e7d32">补翻完成</h2><p>全部 ' + st.total + ' 部已处理' +
       (st.fail ? '，其中 ' + st.fail + ' 部失败保留原文，可再点一次「一键补翻」重试' : '，已全部写入译文缓存') +
@@ -2516,6 +2535,7 @@ function handleRetranslate() {
     const msg = '本批成功 ' + bok + ' / ' + batchCodes.length +
       (remain > 0 ? '，剩 ' + remain + ' 部将在下一批继续。' : '，本轮全部处理完毕。');
     if (remain > 0) return respond(retransPage(title, color, st, msg, nextUrl));
+    clearRtAtMarks(); // 补翻完成：清掉各分片的 _rtAt 痕迹
     storeDelete(RETRANS_STATE_KEY);
     return respond(retransPage(title, color, st, msg, ''));
   };
@@ -2527,7 +2547,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.8.7 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.8.8 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
