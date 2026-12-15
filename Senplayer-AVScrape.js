@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.0 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.1 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,7 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.1：补翻并发 RETRANS_CONCURRENCY 4→10（每批 10 部可并发一次跑完，补翻更快）。不用重新导入 lplugin。
 //   v4.9.0：翻译优化——①翻译失败加 3 分钟冷却(_transFailAt 写回分片)：冷却期内刮削重试跳过该条目，
 //           避免稳定 504 的片让每次 match/batch 都卡到超时、引发 SenPlayer 重试/显示失败；
 //           手动「一键补翻」无视冷却可随时重试，成功后清冷却标记。②片商(studio)/系列(series)不再翻译，保留原名。
@@ -138,7 +139,7 @@ const TRANS_TIMEOUT_RETRANS_MS = 60000; // 状态页「一键补翻」单次翻�
 //   批次退回 15（30 条会让 35B 模型单请求超过 B站网关时限 → 504），靠并发 4 + 长窗口一次补完；
 //   刮削仍用 INDEX_BATCH=15 / TRANS_CONCURRENCY=2 / 30s 保客户端窗口。
 const RETRANS_BATCH = 15;              // 补翻单批文本条数（与刮削同 15：单请求小，避免 B站网关 504）
-const RETRANS_CONCURRENCY = 4;         // 补翻并发请求数（刮削 2 → 补翻 4）
+const RETRANS_CONCURRENCY = 10;        // 补翻并发请求数（每批 10 部 → 并发 10 可一批同时跑完）
 const RETRANS_WATCHDOG_MS = 280000;    // 补翻整体看门狗（规则 timeout=300s，留 20s 余量）
 // 「一键补翻」分批自动续传：单次脚本只处理一批(RETRANS_PAGE 部)，进度页 JS 自动请求下一批，
 //   把大任务(如 2000 部)拆成多次脚本执行，每批都在窗口内，不超时、请求数分散降低 B站限流。
@@ -2572,7 +2573,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.9.0 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.1 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
