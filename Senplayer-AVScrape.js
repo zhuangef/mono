@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.4 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.5 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,8 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.5：分类标签合并成一行（• 分隔）翻译后拆回原数组——每部片待译条目 ~10→3，
+//           一个 chunk 可装多部片，10 部一批的翻译请求数 10→2~4，避免超过引擎并发上限被拆波。不用重新导入 lplugin。
 //   v4.9.4：别名表提前并行预取——开始刮削时即拉 actor-aliases.txt，与刮削/MetaTube、翻译重叠执行，
 //           不再等翻译完才在响应末尾串行下载(省~2s)；预取失败仍回退现拉。不用重新导入 lplugin。
 //   v4.9.3：刮削并发 MT_CONCURRENCY 5→10（10 部一批同时刮，MetaTube 单请求慢时不再排两波，缩短首包耗时）。不用重新导入 lplugin。
@@ -409,6 +411,8 @@ function flattenSummary(s) {
 //   · 移除 studio / series —— 片商与系列保留原名，不再翻译（减少上传与耗时）。
 //   · 新增 summary（简介正文）—— 先压成单行，避免内嵌换行破坏 index 的「N| 逐行锚定」
 //     （一条多行文本会被当成多条、导致译文错位/丢失）。
+//   · categories 合并为一行（• 分隔）—— 减少每部片条目数，让一个 chunk 能装多部片，
+//     翻译请求数下降（翻译后按分隔符拆回原数组）。
 function collectTranslatable(meta) {
   const out = [];
   const add = function (key, idx, val) {
@@ -417,8 +421,24 @@ function collectTranslatable(meta) {
   };
   add('title', -1, meta.title);
   add('summary', -1, flattenSummary(meta.summary));
-  (meta.categories || []).forEach(function (g, i) { add('categories', i, g); });
+  // 分类标签合并成一行（• 分隔）翻译：每部片待译条目从 ~10 条降到 3 条，
+  //   一个 chunk 可装多部片，减少翻译请求数（避免 10 部各发 1 个请求超过并发上限被拆波）。
+  const cats = (meta.categories || []).map(function (g) {
+    return String(g == null ? '' : g).trim();
+  }).filter(Boolean);
+  if (cats.length) out.push({ key: 'categories', idx: -1, text: cats.join('•'), parts: cats.length });
   return out;
+}
+// 把合并翻译后的分类行拆回数组：按分隔符拆分，数量与原文一致才采用；
+//   模型偶发把 • 改写成顿号/逗号时再宽容尝试一次，仍不一致返回 null（调用方保留原文）。
+function splitCategoryLine(s, expected) {
+  const seps = [/\s*[•・·･●▪]\s*/, /\s*[、，,]\s*/];
+  for (let i = 0; i < seps.length; i++) {
+    const parts = String(s == null ? '' : s).split(seps[i])
+      .map(function (x) { return x.trim(); }).filter(Boolean);
+    if (parts.length === expected) return parts;
+  }
+  return null;
 }
 // 译文直接固化到 meta 主字段（缓存只保留译文，不再另存原文+译文两份）。
 //   - 写回后删除 _i18n，并标记 _translated=1，避免缓存命中时被重复翻译。
@@ -429,7 +449,15 @@ function applyTranslated(meta, list, outs) {
     const t = String(outs[i] == null ? '' : outs[i]).trim() || x.text;
     if (x.key === 'categories') {
       if (!Array.isArray(meta.categories)) meta.categories = [];
-      meta.categories[x.idx] = t;
+      // 合并行翻译结果拆回原数组，逐个替换非空项；拆分数量不符则保留原标签不改写。
+      const parts = splitCategoryLine(t, x.parts || meta.categories.length);
+      if (parts) {
+        let pi = 0;
+        for (let j = 0; j < meta.categories.length; j++) {
+          const orig = String(meta.categories[j] == null ? '' : meta.categories[j]).trim();
+          if (orig) meta.categories[j] = parts[pi++];
+        }
+      }
     } else if (x.key === 'actors') {
       // 兼容旧调用（现已不收集 actors）：演员名保持原名，不写入译文。
     } else {
@@ -2603,7 +2631,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.9.4 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.5 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
