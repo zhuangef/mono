@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.8 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.9 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,8 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.9：补翻批次 RETRANS_BATCH 15→6（与刮削 INDEX_BATCH=6 一致：合并分类后每部 3 条 → 约 2 部/请求，
+//           单请求 ~800 字符，避免补翻大批次触发 B站 504）。不用重新导入 lplugin。
 //   v4.9.8：修分类标签未翻译残留——模型把含内部分隔符的标签拆成多项(如 パンスト・タイツ→连裤袜•紧身裤)时，
 //           原逻辑拆分数量不符→回退原文但仍标 _translated=1，导致缓存显示已翻译、SenPlayer 里分类却是日文；
 //           改为数量不符也采纳译文拆分结果；并对存量脏缓存(已翻译但分类含假名)自动只重翻分类行。不用重新导入 lplugin。
@@ -147,9 +149,9 @@ const TRANS_TIMEOUT_MS = 30000;       // 刮削主链路单次翻译超时（30s
 const TRANS_FAIL_COOLDOWN_MS = 3 * 60 * 1000; // 翻译失败冷却 3 分钟：期间刮削重试跳过该条目，避免同一失败片反复卡超时
 const TRANS_TIMEOUT_RETRANS_MS = 60000; // 状态页「一键补翻」单次翻译超时（60s；不占客户端接收窗口，放宽以提升补翻成功率）
 // 「一键补翻」专用吞吐：补翻不占 SenPlayer 接收窗口（独立状态页，需重新导入 lplugin 使 timeout=300 生效）。
-//   批次退回 15（30 条会让 35B 模型单请求超过 B站网关时限 → 504），靠并发 4 + 长窗口一次补完；
-//   刮削仍用 INDEX_BATCH=15 / 30s 保客户端窗口。
-const RETRANS_BATCH = 15;              // 补翻单批文本条数（与刮削同 15：单请求小，避免 B站网关 504）
+//   批次与刮削一致用 6 条/请求（合并分类后约 2 部/请求，单请求 ~800 字符，避免 B站网关 504），
+//   每批 10 部 ≈ 30 条 → 5 个请求，靠并发 10 + 长窗口一次补完。
+const RETRANS_BATCH = 6;               // 补翻单批文本条数（与刮削 INDEX_BATCH=6 一致：合并分类后约 2 部/请求，避免 B站网关 504）
 const RETRANS_CONCURRENCY = 10;        // 补翻并发请求数（每批 10 部 → 并发 10 可一批同时跑完）
 const RETRANS_WATCHDOG_MS = 280000;    // 补翻整体看门狗（规则 timeout=300s，留 20s 余量）
 // 「一键补翻」分批自动续传：单次脚本只处理一批(RETRANS_PAGE 部)，进度页 JS 自动请求下一批，
@@ -2662,7 +2664,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.9.8 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.9 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
