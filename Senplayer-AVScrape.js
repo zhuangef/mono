@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.6 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.7 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,12 +10,12 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.7：取消字符预算限制，改为 INDEX_BATCH 15→6（合并分类后每部 3 条 → 约 2 部/请求，单请求 ~800 字符），
+//           刮削侧用更小批次避免 B站 504。不用重新导入 lplugin。
 //   v4.9.6：翻译分块加字符预算(TRANS_CHUNK_CHARS=800)——合并分类后仅按条目数分组会把 5 部片(≈2200 字符)
 //           塞进一个请求导致 B站 504；按字符兜底约 1~2 部/请求。不用重新导入 lplugin。
 //   v4.9.5：分类标签合并成一行（• 分隔）翻译后拆回原数组——每部片待译条目 ~10→3，
 //           一个 chunk 可装多部片，10 部一批的翻译请求数 10→2~4，避免超过引擎并发上限被拆波。不用重新导入 lplugin。
-//   v4.9.4：别名表提前并行预取——开始刮削时即拉 actor-aliases.txt，与刮削/MetaTube、翻译重叠执行，
-//           不再等翻译完才在响应末尾串行下载(省~2s)；预取失败仍回退现拉。不用重新导入 lplugin。
 //   v4.9.3：刮削并发 MT_CONCURRENCY 5→10（10 部一批同时刮，MetaTube 单请求慢时不再排两波，缩短首包耗时）。不用重新导入 lplugin。
 //   v4.9.2：刮削翻译并发 TRANS_CONCURRENCY 2→10（与补翻一致，刮削时翻译更快）。不用重新导入 lplugin。
 //   v4.9.1：补翻并发 RETRANS_CONCURRENCY 4→10（每批 10 部可并发一次跑完，补翻更快）。不用重新导入 lplugin。
@@ -131,11 +131,7 @@ function artworkCacheOn() {
 const INDEX_API = 'https://index-translate.bilibili.com/v1/chat/completions';
 const INDEX_MODEL = 'Index-Translate-35B-A3B';
 const INDEX_TARGET = '简体中文';       // 目标语言（写在提示词里）
-const INDEX_BATCH = 15;               // 单次请求最多文本条数（逐行锚定；调小以缩短单批翻译耗时、降低超时概率）
-// 单次翻译请求的文本字符预算：分类合并后每部片条目变少(3 条)但字符量不变，
-//   只按条目数分组会把 5 部片(≈2200 字符)塞进一个请求 → B站服务端处理超时 504。
-//   按字符兜底，大约 1~2 部片/请求（单部实测 400~570 字符，成功上限参考值）。
-const TRANS_CHUNK_CHARS = 800;
+const INDEX_BATCH = 6;                // 单次请求最多文本条数（逐行锚定；合并分类后每部片 3 条 → 约 2 部/请求，避免大请求触发 B站 504）
 // DeepL（保留兼容：TRANSLATE_BACKEND='deepl' 时启用，需自己填 key）
 const DEEPL_KEY = '';                 // DeepL 明文 key：不提交公开仓库
 const DEEPL_API = 'https://api-free.deepl.com/v2/translate';
@@ -504,18 +500,13 @@ function translateMetas(metas, cb, timeoutMs, opts) {
     if (list.length) entries.push({ code: code, list: list });
   });
   if (!entries.length) return cb();
-  // 分块双限：条目数(batchSize) + 字符预算(仅 Index-Translate；DeepL 走自有批量接口不限)。
-  //   单部片超过预算时也会独占一个 chunk（cur 为空时无条件放入）。
-  const maxChars = opts.maxChars || (activeTranslateBackend() === 'deepl' ? 0 : TRANS_CHUNK_CHARS);
   const chunks = [];
-  let cur = [], curN = 0, curC = 0;
+  let cur = [], curN = 0;
   entries.forEach(function (e) {
-    let chars = 0;
-    e.list.forEach(function (x) { chars += x.text.length + 6; }); // 含 "N| " 行号前缀
-    if (cur.length && (curN + e.list.length > batchSize || (maxChars && curC + chars > maxChars))) {
-      chunks.push(cur); cur = []; curN = 0; curC = 0;
+    if (cur.length && curN + e.list.length > batchSize) {
+      chunks.push(cur); cur = []; curN = 0;
     }
-    cur.push(e); curN += e.list.length; curC += chars;
+    cur.push(e); curN += e.list.length;
   });
   if (cur.length) chunks.push(cur);
   let left = chunks.length, finished = false, next = 0;
@@ -2644,7 +2635,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.9.6 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.7 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
