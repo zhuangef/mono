@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.14 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.15 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,10 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.15：修补翻反复失败卡死——v4.9.12 的 _segT 把「原样返回的日文段」也记为已成功段，
+//           下次补翻全部复用导致 0 请求可发、又因含假名判失败，无限循环；现 _segT 只存合格译文，
+//           复用前逐段校验；标题/简介/长段译文统一要求非空且不得残留假名（提示词约束的兜底校验）。
+//           不用重新导入 lplugin。
 //   v4.9.14：修「接口 200 翻译成功但仍显示待翻译」——①parseOut 一条锚点都没解析出来时返回 null
 //           （不再静默回退原文），缺行也返回空串按失败处理；②flushEntries 增加单行校验：原文含假名
 //           却原样返回、分类拆分后仍残留假名一律判失败；③回填后复核 needsTranslate，仍为 true 则回滚
@@ -548,6 +552,15 @@ function fixKanaLabel(label) {
   }
   return s;
 }
+// 标题/简介/长段译文是否合格：非空，且不得残留任何假名（提示词要求全译中文、不得保留假名）。
+//   v4.9.14 只拦「与原文字符串完全相同」，模型若漏翻半段或只翻一部分仍会蒙混过关并被缓存，
+//   这里统一收紧：含假名即判失败，避免半截日文固化或 _segT 把未翻原段当成功段复用。
+function translatedTextOk(orig, out) {
+  const t = String(out == null ? '' : out).trim();
+  if (!t) return false;
+  if (KANA_RE.test(t)) return false; // 分类不经此函数（分类另走 fixKanaLabel 兜底）
+  return true;
+}
 // 译文直接固化到 meta 主字段（缓存只保留译文，不再另存原文+译文两份）。
 //   - 写回后删除 _i18n，并标记 _translated=1，避免缓存命中时被重复翻译。
 //   - 未返回/为空的项保留原值（原文），不丢数据。
@@ -630,11 +643,13 @@ function translateMetas(metas, cb, timeoutMs, opts) {
       const segs = (x.key === 'categories') ? [x.text] : splitLongText(x.text);
       x._segs = segs.length ? segs : [x.text];
       x._outs = new Array(x._segs.length);
-      // 长简介分段增量：上次已成功的段（meta._segT）直接复用，本次只送缺失段
+      // 长简介分段增量：上次已成功的段（meta._segT）直接复用，本次只送缺失段。
+      //   旧版会把「原样返回的日文段」也存进 _segT，导致后续每次都被当成已翻、无请求可发却又判失败，
+      //   永远卡死；这里复用前逐段校验，不合格的当缺失段重新送翻。
       if (x.key === 'summary' && x._segs.length > 1 && meta &&
           Array.isArray(meta._segT) && meta._segT.length === x._segs.length) {
         for (let i = 0; i < x._segs.length; i++) {
-          if (meta._segT[i]) x._outs[i] = meta._segT[i];
+          if (translatedTextOk(x._segs[i], meta._segT[i])) x._outs[i] = String(meta._segT[i]).trim();
         }
       }
       x._segs.forEach(function (seg, si) {
@@ -683,8 +698,7 @@ function translateMetas(metas, cb, timeoutMs, opts) {
         if (parts.some(function (p) { return KANA_RE.test(fixKanaLabel(p)); })) return false;
         return true;
       }
-      if (KANA_RE.test(orig) && tr === orig) return false;
-      return true;
+      return translatedTextOk(orig, tr);
     };
     entries.forEach(function (e) {
       const meta = metas[e.code];
@@ -698,16 +712,19 @@ function translateMetas(metas, cb, timeoutMs, opts) {
         if (x.key === 'summary' && segs.length > 1) {
           segsDone = [];
           for (let i = 0; i < segs.length; i++) {
+            // 只把「合格译文」记为已成功段：原样返回的日文/残留假名段不算，下次重翻
             const gv = got[i];
-            segsDone.push(gv != null && String(gv).trim() !== '' ? String(gv).trim() : '');
+            segsDone.push(translatedTextOk(segs[i], gv) ? String(gv).trim() : '');
           }
         }
         let bad = false;
-        for (let i = 0; i < segs.length; i++) {
-          const v = got[i];
-          if (v == null || String(v).trim() === '' ||
-              (segs.length > 1 && String(segs[i]).length >= 20 && KANA_RE.test(segs[i]) &&
-               String(v).trim() === String(segs[i]).trim())) { bad = true; break; }
+        if (x.key === 'categories') {
+          const g0 = got[0];
+          if (g0 == null || String(g0).trim() === '') bad = true;
+        } else {
+          for (let i = 0; i < segs.length; i++) {
+            if (!translatedTextOk(segs[i], got[i])) { bad = true; break; }
+          }
         }
         if (bad) { ok = false; return; }
         const joined = segs.length > 1 ? got.join('') : got[0];
@@ -2887,7 +2904,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.9.14 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.15 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
