@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.12 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.13 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,10 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.13：修补翻拆段后仍大量 504——实测 3 段/请求≈29s 贴近网关 30s 超时线，且 504 是随机波动：
+//           ①长段每请求仅 1 段（单段 5~10s 稳定返回），补翻长段失败自动重试 2 次；
+//           ②分段增量缓存 _segT：失败部已成功的长简介段写回分片，下次补翻只补缺失段；
+//           ③假名判定排除中点「・」，避免「和服・浴衣」类标签永远被判脏缓存。不用重新导入 lplugin。
 //   v4.9.12：修补翻 16 部长简介条目全 504——单请求送整段 700~2500 字简介，35B 模型译文过长超过
 //           B站网关时限；改为按句拆段(≤120 字/段)分别送翻、每请求最多 3 段，全部段成功后再拼回完整译文；
 //           任一段失败/漏译则整部按失败保留原文并记冷却(不置 _translated)，避免半截日文固化。
@@ -161,8 +165,9 @@ const TRANS_FAIL_COOLDOWN_MS = 3 * 60 * 1000; // 翻译失败冷却 3 分钟：�
 // 超长文本（简介/标题）拆段送翻：单段字符上限。B站翻译网关对单请求输出长度敏感，
 //   整段 700~2500 字简介经 35B 模型生成译文常超过网关时限返回 504；按句切成 ≤120 字段
 //   分别送翻（每请求 3 段），输出短、返回快，全部成功后再按序拼回完整译文。
-const TRANS_SEG_CHARS = 120;          // 长文本单段字符上限
-const TRANS_LONG_BATCH = 3;           // 拆段文本每请求最多段数（约 360 字符/请求，控制单次输出时长）
+const TRANS_SEG_CHARS = 120;          // 长文本单段字符上限（实测单行 ~120 字 5~10s 稳定返回）
+const TRANS_LONG_BATCH = 1;           // 拆段文本每请求仅 1 段：多段合并会让模型单次输出翻倍（实测 3 段≈29s 贴网关 30s 超时线，频繁 504）
+const TRANS_LONG_RETRY = 2;           // 补翻长段失败重试次数（B站网关 504 是随机波动：同一段重试通常几秒即成功）
 const TRANS_TIMEOUT_RETRANS_MS = 60000; // 状态页「一键补翻」单次翻译超时（60s；不占客户端接收窗口，放宽以提升补翻成功率）
 // 「一键补翻」专用吞吐：补翻不占 SenPlayer 接收窗口（独立状态页，需重新导入 lplugin 使 timeout=300 生效）。
 //   批次与刮削一致用 6 条/请求（合并分类后约 2 部/请求，单请求 ~800 字符，避免 B站网关 504），
@@ -464,7 +469,7 @@ function splitLongText(s) {
 function hasUntranslatedCats(meta) {
   if (!meta || !Array.isArray(meta.categories)) return false;
   return meta.categories.some(function (g) {
-    return /[\u3040-\u30ff]/.test(String(g == null ? '' : g));
+    return KANA_RE.test(String(g == null ? '' : g));
   });
 }
 function collectTranslatable(meta) {
@@ -506,7 +511,9 @@ function splitCategoryLine(s, expected) {
 // 分类标签残留日文兜底：模型偶发把片假名专有名词（ギリモザ/デジモ）或同义标签（寝取られ）原样保留，
 //   导致 hasUntranslatedCats 反复命中、状态页一直显示待翻译。提示词已要求全部译成中文，
 //   这里再按词表兜底（整项精确匹配优先，其次按词长子串替换），仍覆盖不到的保留原文。
-const KANA_RE = /[\u3040-\u30ff]/;
+// 日文假名（含片假名，排除 U+30FB「・」中点：中文标签「和服・浴衣」里的中点是合法中文符号，
+//   旧正则把中点当假名，导致这类标签永远被判脏缓存、反复补翻不消失）
+const KANA_RE = /[\u3040-\u309F\u30A0-\u30FA\u30FC-\u30FF]/;
 const KANA_LABEL_MAP = {
   '寝取り・寝取られ・NTR': '寝取/被戴绿帽/NTR',
   '寝取られ': '被戴绿帽',
@@ -587,6 +594,7 @@ function translateMetas(metas, cb, timeoutMs, opts) {
   const batchSize = opts.batchSize || (activeTranslateBackend() === 'deepl' ? DEEPL_BATCH : INDEX_BATCH);
   const concurrency = opts.concurrency || TRANS_CONCURRENCY;
   const maxChars = opts.maxChars || 0; // 仅补翻传入：单请求文本字符上限（0=不限制，刮削保持纯条数分批）
+  const longRetry = opts.longRetry || 0; // 长段（拆段）失败重试次数：仅补翻传入，刮削为 0 保客户端窗口
   const now = Date.now();
   const ignoreFailCooldown = !!opts.ignoreFailCooldown; // 手动补翻无视冷却，随时可重试
   const codes = Object.keys(metas).filter(function (c) {
@@ -610,12 +618,21 @@ function translateMetas(metas, cb, timeoutMs, opts) {
   //   避免整段长简介一次送翻产生长输出 → B站网关 504；分类行不拆（需保持 • 结构整体拆回）。
   const normalTasks = [], longTasks = [];
   entries.forEach(function (e) {
+    const meta = metas[e.code];
     e.ok = true;
     e.list.forEach(function (x) {
       const segs = (x.key === 'categories') ? [x.text] : splitLongText(x.text);
       x._segs = segs.length ? segs : [x.text];
       x._outs = new Array(x._segs.length);
+      // 长简介分段增量：上次已成功的段（meta._segT）直接复用，本次只送缺失段
+      if (x.key === 'summary' && x._segs.length > 1 && meta &&
+          Array.isArray(meta._segT) && meta._segT.length === x._segs.length) {
+        for (let i = 0; i < x._segs.length; i++) {
+          if (meta._segT[i]) x._outs[i] = meta._segT[i];
+        }
+      }
       x._segs.forEach(function (seg, si) {
+        if (x._outs[si] != null) return;
         const tk = { e: e, x: x, si: si, text: seg, long: x._segs.length > 1 };
         (tk.long ? longTasks : normalTasks).push(tk);
       });
@@ -634,14 +651,15 @@ function translateMetas(metas, cb, timeoutMs, opts) {
     if (cur.length) chunks.push(cur);
   };
   pack(normalTasks, batchSize, maxChars);
-  // 拆段任务单独打包：每请求最多 TRANS_LONG_BATCH 段（约 360 字符），控制单次输出时长。
+  // 拆段任务单独打包：每请求仅 1 段（实测多段合并会让单次生成时间翻倍、贴近网关 30s 上限）。
   pack(longTasks, Math.min(batchSize, TRANS_LONG_BATCH), maxChars);
   let left = chunks.length, finished = false, next = 0;
   const done = function () { if (!finished) { finished = true; cb(); } };
   // 全部 chunk 返回后统一回填（同一部片的字段/分段可能分布在多个请求里）：
   //   · 全部条目每段都有非空译文 → applyTranslated 固化译文并写缓存；
   //   · 任一段失败/漏译（空译文，或长段译文与原文完全相同仍含假名）→ 整部按失败处理：
-  //     保留原文、写失败冷却时间戳，不置 _translated，避免把半截日文固化进缓存。
+  //     保留原文、写失败冷却时间戳，不置 _translated，避免把半截日文固化进缓存；
+  //   · 失败时长简介已成功的段写入 meta._segT（分段增量），下次补翻只补缺失段。
   const flushEntries = function () {
     const failAt = Date.now();
     let nFail = 0;
@@ -650,9 +668,17 @@ function translateMetas(metas, cb, timeoutMs, opts) {
       if (!meta) return;
       let ok = e.ok !== false;
       const outs = [];
+      let segsDone = null;
       e.list.forEach(function (x) {
         const segs = x._segs || [x.text];
         const got = x._outs || [];
+        if (x.key === 'summary' && segs.length > 1) {
+          segsDone = [];
+          for (let i = 0; i < segs.length; i++) {
+            const gv = got[i];
+            segsDone.push(gv != null && String(gv).trim() !== '' ? String(gv).trim() : '');
+          }
+        }
         let bad = false;
         for (let i = 0; i < segs.length; i++) {
           const v = got[i];
@@ -665,9 +691,12 @@ function translateMetas(metas, cb, timeoutMs, opts) {
       });
       if (ok && outs.length === e.list.length) {
         applyTranslated(meta, e.list, outs);
+        if (meta._segT) delete meta._segT; // 整部完成：清掉分段增量缓存
         movieSet(e.code, meta); // 译文随分片缓存，下次刮削零请求
       } else {
         nFail++;
+        // 已成功的长简介段写回分片，下次只补缺失段，不重复送已翻片段
+        if (segsDone && segsDone.some(function (v) { return v; })) meta._segT = segsDone;
         meta._transFailAt = failAt;
         movieSet(e.code, meta);
       }
@@ -675,28 +704,40 @@ function translateMetas(metas, cb, timeoutMs, opts) {
     if (nFail) log('translate skip for ' + nFail + ' movies (keep original, cooldown ' +
         Math.round(TRANS_FAIL_COOLDOWN_MS / 60000) + 'min)');
   };
+  if (!chunks.length) {
+    try { flushEntries(); } catch (err) { log('translate apply error ' + err); }
+    return done();
+  }
   const run = function () {
     if (next >= chunks.length) return;
     const chunk = chunks[next++];
     const texts = chunk.map(function (tk) { return tk.text; });
-    translateTexts(texts, function (outs) {
-      try {
-        if (outs) {
-          chunk.forEach(function (tk, i) {
-            const v = outs[i];
-            if (v == null || String(v).trim() === '') { tk.e.ok = false; return; }
-            tk.x._outs[tk.si] = String(v).trim();
-          });
-        } else {
-          chunk.forEach(function (tk) { tk.e.ok = false; });
+    const isLong = !!(chunk[0] && chunk[0].long);
+    const attempt = function (tries) {
+      translateTexts(texts, function (outs) {
+        if (!outs && isLong && tries < longRetry) {
+          // 长段 504 多为 B站网关随机波动：同一段稍后重试（仅补翻开启，刮削重试会拖过客户端窗口）
+          return later(function () { attempt(tries + 1); }, 300);
         }
-      } catch (err) { log('translate apply error ' + err); chunk.forEach(function (tk) { tk.e.ok = false; }); }
-      if (--left <= 0) {
-        try { flushEntries(); } catch (err) { log('translate apply error ' + err); }
-        return done();
-      }
-      run();
-    }, timeoutMs);
+        try {
+          if (outs) {
+            chunk.forEach(function (tk, i) {
+              const v = outs[i];
+              if (v == null || String(v).trim() === '') { tk.e.ok = false; return; }
+              tk.x._outs[tk.si] = String(v).trim();
+            });
+          } else {
+            chunk.forEach(function (tk) { tk.e.ok = false; });
+          }
+        } catch (err) { log('translate apply error ' + err); chunk.forEach(function (tk) { tk.e.ok = false; }); }
+        if (--left <= 0) {
+          try { flushEntries(); } catch (err) { log('translate apply error ' + err); }
+          return done();
+        }
+        run();
+      }, timeoutMs);
+    };
+    attempt(0);
   };
   const n = Math.min(concurrency, chunks.length);
   for (let i = 0; i < n; i++) run();
@@ -2795,12 +2836,12 @@ function handleRetranslate() {
   later(function () { finish(true); }, RETRANS_WATCHDOG_MS);
   translateMetas(metas, function () { finish(false); },
     TRANS_TIMEOUT_RETRANS_MS, { batchSize: RETRANS_BATCH, concurrency: RETRANS_CONCURRENCY,
-      maxChars: RETRANS_MAX_CHARS, ignoreFailCooldown: true });
+      maxChars: RETRANS_MAX_CHARS, ignoreFailCooldown: true, longRetry: TRANS_LONG_RETRY });
 }
 
 migrateOldCache();
 
-log('v4.9.12 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.13 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
