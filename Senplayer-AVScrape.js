@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.9 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.10 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,10 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.10：修状态页待翻译数量漏计——v4.9.8 引入脏缓存(已标 _translated 但分类含假名)重翻后，
+//           状态页仍只按 !_translated 统计，漏掉脏缓存，数字小于一键补翻实际处理的条数；
+//           抽出统一判定 needsTranslate(m) 供状态页/补翻候选/翻译过滤共用；同时影片/演员缓存数改按
+//           有效分片统计（不再用索引长度，避免残留失效条目虚增）。不用重新导入 lplugin。
 //   v4.9.9：补翻批次 RETRANS_BATCH 15→6（与刮削 INDEX_BATCH=6 一致：合并分类后每部 3 条 → 约 2 部/请求，
 //           单请求 ~800 字符，避免补翻大批次触发 B站 504）。不用重新导入 lplugin。
 //   v4.9.8：修分类标签未翻译残留——模型把含内部分隔符的标签拆成多项(如 パンスト・タイツ→连裤袜•紧身裤)时，
@@ -502,6 +506,12 @@ function applyTranslated(meta, list, outs) {
 function transFailCooling(m, now) {
   return !!(m && m._transFailAt && (now - m._transFailAt) < TRANS_FAIL_COOLDOWN_MS);
 }
+// 待翻译判定（状态页统计 / 一键补翻候选 / 刮削翻译过滤三处共用）：
+//   未翻译(!_translated) 或有脏缓存（已标已翻译但分类仍残留假名）且有可译内容。
+//   三处走同一函数，避免判定不一致导致状态页数量与补翻实际数量对不上。
+function needsTranslate(m) {
+  return !!(m && (!m._translated || hasUntranslatedCats(m)) && collectTranslatable(m).length);
+}
 // 批量翻译 metas（含缓存命中与本次新刮的），按批次切块、TRANS_CONCURRENCY 并发。
 function translateMetas(metas, cb, timeoutMs, opts) {
   if (!translateEnabled() || _deeplDisabled) return cb();
@@ -517,7 +527,7 @@ function translateMetas(metas, cb, timeoutMs, opts) {
     // 跳过已固化译文的条目（_translated）。旧缓存虽带 _i18n 但主字段仍是
     //   原文，需重新翻译一次把译文固化到主字段并删除 _i18n（顺带补上 summary 译文）。
     //   例外：已标记已翻译但分类仍残留日文（历史拆分回退）的脏缓存要重新纳入，只重翻分类行。
-    if (!m || (m._translated && !hasUntranslatedCats(m))) return false;
+    if (!needsTranslate(m)) return false;
     // 失败冷却期内跳过：避免某条目稳定 504 时，每次 match/batch 重试都再等超时。
     if (!ignoreFailCooldown && transFailCooling(m, now)) return false;
     return true;
@@ -2455,15 +2465,20 @@ function statusRow(k, v) {
 function handleStatus() {
   const idx = storeRead(CACHE_INDEX_KEY) || [];
   const actorIdx = storeRead(ACTOR_INDEX_KEY) || [];
-  const nCache = idx.length, nActor = actorIdx.length;
   const rts = storeRead(RETRANS_STATE_KEY); // 未完成的补翻进度（用于「继续补翻」入口）
   const rtsActive = rts && rts.done < rts.total && Date.now() - (rts.ts || 0) <= 86400000;
-  // 统计待翻译条目数——所有未翻译且有可翻译内容的条目（含刮削时没开翻译的）
-  let nRetrans = 0;
-  if (translateEnabled()) idx.forEach(function (code) {
+  // 统计待翻译条目数——与一键补翻候选(retransCandidates)共用 needsTranslate：
+  //   未翻译 + 分类残留日文的脏缓存，且存在可译内容。
+  // 缓存数量按有效分片统计（索引可能残留已失效/失败的条目，不再直接数索引长度虚增）。
+  let nCache = 0, nRetrans = 0;
+  idx.forEach(function (code) {
     const m = movieGet(code);
-    if (m && !m._translated && collectTranslatable(m).length) nRetrans++;
+    if (!m) return;
+    nCache++;
+    if (translateEnabled() && needsTranslate(m)) nRetrans++;
   });
+  let nActor = 0;
+  actorIdx.forEach(function (name) { if (actorGet(name)) nActor++; });
   const body = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<title>MetaTube 刮削状态</title></head><body style="font:15px -apple-system;padding:20px;line-height:1.7;max-width:680px">' +
     '<h2>MetaTube 刮削状态</h2>' +
@@ -2541,7 +2556,7 @@ function retransCandidates(roundTs) {
   const out = [];
   (storeRead(CACHE_INDEX_KEY) || []).forEach(function (code) {
     const m = movieGet(code);
-    if (m && (!m._translated || hasUntranslatedCats(m)) && collectTranslatable(m).length && m._rtAt !== roundTs) out.push(code);
+    if (needsTranslate(m) && m._rtAt !== roundTs) out.push(code);
   });
   return out;
 }
@@ -2664,7 +2679,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.9.9 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.10 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
