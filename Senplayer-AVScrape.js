@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.11 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.12 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,9 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.12：修补翻 16 部长简介条目全 504——单请求送整段 700~2500 字简介，35B 模型译文过长超过
+//           B站网关时限；改为按句拆段(≤120 字/段)分别送翻、每请求最多 3 段，全部段成功后再拼回完整译文；
+//           任一段失败/漏译则整部按失败保留原文并记冷却(不置 _translated)，避免半截日文固化。
 //   v4.9.11：修补翻后仍大面积未翻译——①分类标签残留假名兜底：提示词要求片假名专有名词也译，
 //           并对模型原样保留的 寝取られ/ギリモザ/デジモ 等按词表兜底替换，避免写回后仍被判脏缓存；
 //           ②补翻单请求加字符预算 RETRANS_MAX_CHARS=800（仅补翻），长简介条目单独成组，避免大请求 504 连坐；
@@ -155,6 +158,11 @@ const TRANS_CONCURRENCY = 10;         // 同时发出的翻译请求数（刮削
 const TRANS_MIN_GAP_MS = 120;         // 相邻翻译请求最小间隔
 const TRANS_TIMEOUT_MS = 30000;       // 刮削主链路单次翻译超时（30s；失败/超时立即回原文、不重试）
 const TRANS_FAIL_COOLDOWN_MS = 3 * 60 * 1000; // 翻译失败冷却 3 分钟：期间刮削重试跳过该条目，避免同一失败片反复卡超时
+// 超长文本（简介/标题）拆段送翻：单段字符上限。B站翻译网关对单请求输出长度敏感，
+//   整段 700~2500 字简介经 35B 模型生成译文常超过网关时限返回 504；按句切成 ≤120 字段
+//   分别送翻（每请求 3 段），输出短、返回快，全部成功后再按序拼回完整译文。
+const TRANS_SEG_CHARS = 120;          // 长文本单段字符上限
+const TRANS_LONG_BATCH = 3;           // 拆段文本每请求最多段数（约 360 字符/请求，控制单次输出时长）
 const TRANS_TIMEOUT_RETRANS_MS = 60000; // 状态页「一键补翻」单次翻译超时（60s；不占客户端接收窗口，放宽以提升补翻成功率）
 // 「一键补翻」专用吞吐：补翻不占 SenPlayer 接收窗口（独立状态页，需重新导入 lplugin 使 timeout=300 生效）。
 //   批次与刮削一致用 6 条/请求（合并分类后约 2 部/请求，单请求 ~800 字符，避免 B站网关 504），
@@ -422,6 +430,26 @@ function flattenSummary(s) {
     })
     .trim();
 }
+// 超长文本按句拆段：≤TRANS_SEG_CHARS 原样返回；否则在窗口后半段找最近的分句/句末标点切，
+//   找不到标点才硬切。用 code point 切分避免截断代理对。
+function splitLongText(s) {
+  const t = String(s == null ? '' : s).trim();
+  const chars = Array.from(t);
+  if (chars.length <= TRANS_SEG_CHARS) return t ? [t] : [];
+  const out = [];
+  let start = 0;
+  while (chars.length - start > TRANS_SEG_CHARS) {
+    let cut = start + TRANS_SEG_CHARS;
+    const minCut = start + Math.min(TRANS_SEG_CHARS, Math.max(30, Math.floor(TRANS_SEG_CHARS / 2)));
+    for (let i = cut; i > minCut; i--) {
+      if (/[。！？!?；;、，,]/.test(chars[i - 1])) { cut = i; break; }
+    }
+    out.push(chars.slice(start, cut).join(''));
+    start = cut;
+  }
+  if (start < chars.length) out.push(chars.slice(start).join(''));
+  return out.filter(function (x) { return x.trim(); });
+}
 // 从 meta 收集需要翻译的短文本，保留位置以便回填。
 //   · 移除 director / actors —— 这两类译文在 buildEntity 里从未被读取（演员栏/导演栏
 //     按历史设计保留原名），送去翻译只是白上传+耗额度，故不再收集。
@@ -578,46 +606,95 @@ function translateMetas(metas, cb, timeoutMs, opts) {
     if (list.length) entries.push({ code: code, list: list });
   });
   if (!entries.length) return cb();
-  const chunks = [];
-  let cur = [], curN = 0, curChars = 0;
+  // 展开为翻译行任务：长文本（简介/长标题）拆段成多条短行，分别打包送入不同请求，
+  //   避免整段长简介一次送翻产生长输出 → B站网关 504；分类行不拆（需保持 • 结构整体拆回）。
+  const normalTasks = [], longTasks = [];
   entries.forEach(function (e) {
-    let eChars = 0;
-    e.list.forEach(function (x) { eChars += String(x.text).length + 3; }); // 含 "N| " 前缀开销
-    const overN = cur.length && (curN + e.list.length > batchSize);
-    const overC = cur.length && maxChars && (curChars + eChars > maxChars);
-    if (overN || overC) { chunks.push(cur); cur = []; curN = 0; curChars = 0; }
-    cur.push(e); curN += e.list.length; curChars += eChars;
+    e.ok = true;
+    e.list.forEach(function (x) {
+      const segs = (x.key === 'categories') ? [x.text] : splitLongText(x.text);
+      x._segs = segs.length ? segs : [x.text];
+      x._outs = new Array(x._segs.length);
+      x._segs.forEach(function (seg, si) {
+        const tk = { e: e, x: x, si: si, text: seg, long: x._segs.length > 1 };
+        (tk.long ? longTasks : normalTasks).push(tk);
+      });
+    });
   });
-  if (cur.length) chunks.push(cur);
+  const chunks = [];
+  const pack = function (list, size, chars) {
+    let cur = [], curN = 0, curChars = 0;
+    list.forEach(function (tk) {
+      const len = String(tk.text).length + 3; // 含 "N| " 前缀开销
+      const overN = cur.length && (curN + 1 > size);
+      const overC = cur.length && chars && (curChars + len > chars);
+      if (overN || overC) { chunks.push(cur); cur = []; curN = 0; curChars = 0; }
+      cur.push(tk); curN += 1; curChars += len;
+    });
+    if (cur.length) chunks.push(cur);
+  };
+  pack(normalTasks, batchSize, maxChars);
+  // 拆段任务单独打包：每请求最多 TRANS_LONG_BATCH 段（约 360 字符），控制单次输出时长。
+  pack(longTasks, Math.min(batchSize, TRANS_LONG_BATCH), maxChars);
   let left = chunks.length, finished = false, next = 0;
   const done = function () { if (!finished) { finished = true; cb(); } };
+  // 全部 chunk 返回后统一回填（同一部片的字段/分段可能分布在多个请求里）：
+  //   · 全部条目每段都有非空译文 → applyTranslated 固化译文并写缓存；
+  //   · 任一段失败/漏译（空译文，或长段译文与原文完全相同仍含假名）→ 整部按失败处理：
+  //     保留原文、写失败冷却时间戳，不置 _translated，避免把半截日文固化进缓存。
+  const flushEntries = function () {
+    const failAt = Date.now();
+    let nFail = 0;
+    entries.forEach(function (e) {
+      const meta = metas[e.code];
+      if (!meta) return;
+      let ok = e.ok !== false;
+      const outs = [];
+      e.list.forEach(function (x) {
+        const segs = x._segs || [x.text];
+        const got = x._outs || [];
+        let bad = false;
+        for (let i = 0; i < segs.length; i++) {
+          const v = got[i];
+          if (v == null || String(v).trim() === '' ||
+              (segs.length > 1 && String(segs[i]).length >= 20 && KANA_RE.test(segs[i]) &&
+               String(v).trim() === String(segs[i]).trim())) { bad = true; break; }
+        }
+        if (bad) { ok = false; return; }
+        outs.push(segs.length > 1 ? got.join('') : got[0]);
+      });
+      if (ok && outs.length === e.list.length) {
+        applyTranslated(meta, e.list, outs);
+        movieSet(e.code, meta); // 译文随分片缓存，下次刮削零请求
+      } else {
+        nFail++;
+        meta._transFailAt = failAt;
+        movieSet(e.code, meta);
+      }
+    });
+    if (nFail) log('translate skip for ' + nFail + ' movies (keep original, cooldown ' +
+        Math.round(TRANS_FAIL_COOLDOWN_MS / 60000) + 'min)');
+  };
   const run = function () {
     if (next >= chunks.length) return;
     const chunk = chunks[next++];
-    const texts = [];
-    chunk.forEach(function (e) { e.list.forEach(function (x) { texts.push(x.text); }); });
+    const texts = chunk.map(function (tk) { return tk.text; });
     translateTexts(texts, function (outs) {
       try {
         if (outs) {
-          let p = 0;
-          chunk.forEach(function (e) {
-            applyTranslated(metas[e.code], e.list, outs.slice(p, p + e.list.length));
-            p += e.list.length;
-            movieSet(e.code, metas[e.code]); // 译文随分片缓存，下次刮削零请求
+          chunk.forEach(function (tk, i) {
+            const v = outs[i];
+            if (v == null || String(v).trim() === '') { tk.e.ok = false; return; }
+            tk.x._outs[tk.si] = String(v).trim();
           });
         } else {
-          // 失败保留原文，并记失败冷却时间戳（写回分片）：冷却期内刮削不再重试该条目，
-          //   避免同一失败片每次都卡到超时；冷却后可再试，手动「一键补翻」无视冷却。
-          const failAt = Date.now();
-          chunk.forEach(function (e) {
-            const m = metas[e.code];
-            if (m) { m._transFailAt = failAt; movieSet(e.code, m); }
-          });
-          log('translate skip for ' + chunk.length + ' movies (keep original, cooldown ' +
-              Math.round(TRANS_FAIL_COOLDOWN_MS / 60000) + 'min)');
+          chunk.forEach(function (tk) { tk.e.ok = false; });
         }
-      } catch (e) { log('translate apply error ' + e); }
-      if (--left <= 0) return done();
+      } catch (err) { log('translate apply error ' + err); chunk.forEach(function (tk) { tk.e.ok = false; }); }
+      if (--left <= 0) {
+        try { flushEntries(); } catch (err) { log('translate apply error ' + err); }
+        return done();
+      }
       run();
     }, timeoutMs);
   };
@@ -2723,7 +2800,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.9.11 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.12 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
