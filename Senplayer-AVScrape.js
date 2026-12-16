@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.13 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.14 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,10 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.14：修「接口 200 翻译成功但仍显示待翻译」——①parseOut 一条锚点都没解析出来时返回 null
+//           （不再静默回退原文），缺行也返回空串按失败处理；②flushEntries 增加单行校验：原文含假名
+//           却原样返回、分类拆分后仍残留假名一律判失败；③回填后复核 needsTranslate，仍为 true 则回滚
+//           原文并记失败冷却，不写脏缓存。不用重新导入 lplugin。
 //   v4.9.13：修补翻拆段后仍大量 504——实测 3 段/请求≈29s 贴近网关 30s 超时线，且 504 是随机波动：
 //           ①长段每请求仅 1 段（单段 5~10s 稳定返回），补翻长段失败自动重试 2 次；
 //           ②分段增量缓存 _segT：失败部已成功的长简介段写回分片，下次补翻只补缺失段；
@@ -322,11 +326,13 @@ function indexTranslate(texts, cb, timeoutMs) {
       const mm = ln.match(/^\s*(\d+)\s*\|\s*(.*)$/);
       if (mm) byNo[parseInt(mm[1], 10)] = mm[2].trim();
     });
-    const outs = texts.map(function (t, i) {
+    // 一条锚点都没解析出来：响应格式异常（或模型没按「N| 译文」输出），按失败处理，
+    //   不能静默回退原文——否则会把日文原文当译文写回并标 _translated=1。
+    if (!Object.keys(byNo).length) return null;
+    return texts.map(function (t, i) {
       const v = byNo[i + 1];
-      return (v && v !== '') ? v : t; // 缺行/空行保留原文
+      return (v && v !== '') ? v : ''; // 缺行/空行返回空串 → 调用方判失败
     });
-    return outs;
   };
   const send = function () {
     let done = false;
@@ -663,6 +669,23 @@ function translateMetas(metas, cb, timeoutMs, opts) {
   const flushEntries = function () {
     const failAt = Date.now();
     let nFail = 0;
+    // 单条译文校验：空译文、原文含假名却原样返回、分类拆分后仍残留假名（fixKanaLabel 兜底后），
+    //   一律判失败——避免 200 但实际没翻的内容写进缓存并标 _translated=1。
+    const validOut = function (meta, x, t) {
+      const orig = String(x.text == null ? '' : x.text).trim();
+      const tr = String(t == null ? '' : t).trim();
+      if (!tr) return false;
+      if (x.key === 'categories') {
+        const expected = x.parts || (Array.isArray(meta.categories) ? meta.categories.length : 0);
+        const parts = splitCategoryLine(tr, expected);
+        if (!parts || !parts.length) return false;
+        // 分类：拆分后逐项过 fixKanaLabel 兜底，仍残留假名（模型原样保留且词表未覆盖）才判失败。
+        if (parts.some(function (p) { return KANA_RE.test(fixKanaLabel(p)); })) return false;
+        return true;
+      }
+      if (KANA_RE.test(orig) && tr === orig) return false;
+      return true;
+    };
     entries.forEach(function (e) {
       const meta = metas[e.code];
       if (!meta) return;
@@ -687,10 +710,33 @@ function translateMetas(metas, cb, timeoutMs, opts) {
                String(v).trim() === String(segs[i]).trim())) { bad = true; break; }
         }
         if (bad) { ok = false; return; }
-        outs.push(segs.length > 1 ? got.join('') : got[0]);
+        const joined = segs.length > 1 ? got.join('') : got[0];
+        if (!validOut(meta, x, joined)) { ok = false; return; }
+        outs.push(joined);
       });
+      let applied = false;
       if (ok && outs.length === e.list.length) {
+        // 回填前快照，applyTranslated 后复核 needsTranslate；仍为 true 就回滚，不落脏缓存。
+        const snap = {
+          title: meta.title,
+          summary: meta.summary,
+          categories: Array.isArray(meta.categories) ? meta.categories.slice() : meta.categories,
+          translated: Object.prototype.hasOwnProperty.call(meta, '_translated') ? meta._translated : undefined,
+          failAt: Object.prototype.hasOwnProperty.call(meta, '_transFailAt') ? meta._transFailAt : undefined
+        };
         applyTranslated(meta, e.list, outs);
+        if (!needsTranslate(meta)) {
+          applied = true;
+        } else {
+          log('translate verify failed for ' + e.code + ' (rollback to original)');
+          meta.title = snap.title;
+          meta.summary = snap.summary;
+          meta.categories = snap.categories;
+          if (snap.translated === undefined) delete meta._translated; else meta._translated = snap.translated;
+          if (snap.failAt === undefined) delete meta._transFailAt; else meta._transFailAt = snap.failAt;
+        }
+      }
+      if (applied) {
         if (meta._segT) delete meta._segT; // 整部完成：清掉分段增量缓存
         movieSet(e.code, meta); // 译文随分片缓存，下次刮削零请求
       } else {
@@ -2841,7 +2887,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.9.13 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.14 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
