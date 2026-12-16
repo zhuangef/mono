@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.10 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.11 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,10 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.11：修补翻后仍大面积未翻译——①分类标签残留假名兜底：提示词要求片假名专有名词也译，
+//           并对模型原样保留的 寝取られ/ギリモザ/デジモ 等按词表兜底替换，避免写回后仍被判脏缓存；
+//           ②补翻单请求加字符预算 RETRANS_MAX_CHARS=800（仅补翻），长简介条目单独成组，避免大请求 504 连坐；
+//           ③补翻成功计数改用 !needsTranslate（脏缓存失败不再误计成功）。不用重新导入 lplugin。
 //   v4.9.10：修状态页待翻译数量漏计——v4.9.8 引入脏缓存(已标 _translated 但分类含假名)重翻后，
 //           状态页仍只按 !_translated 统计，漏掉脏缓存，数字小于一键补翻实际处理的条数；
 //           抽出统一判定 needsTranslate(m) 供状态页/补翻候选/翻译过滤共用；同时影片/演员缓存数改按
@@ -156,6 +160,7 @@ const TRANS_TIMEOUT_RETRANS_MS = 60000; // 状态页「一键补翻」单次翻�
 //   批次与刮削一致用 6 条/请求（合并分类后约 2 部/请求，单请求 ~800 字符，避免 B站网关 504），
 //   每批 10 部 ≈ 30 条 → 5 个请求，靠并发 10 + 长窗口一次补完。
 const RETRANS_BATCH = 6;               // 补翻单批文本条数（与刮削 INDEX_BATCH=6 一致：合并分类后约 2 部/请求，避免 B站网关 504）
+const RETRANS_MAX_CHARS = 800;         // 补翻单请求字符预算（仅补翻启用）：含长简介的失败条目会被单独分到一组，避免 3~9KB 大请求 504 连坐同批分类行
 const RETRANS_CONCURRENCY = 10;        // 补翻并发请求数（每批 10 部 → 并发 10 可一批同时跑完）
 const RETRANS_WATCHDOG_MS = 280000;    // 补翻整体看门狗（规则 timeout=300s，留 20s 余量）
 // 「一键补翻」分批自动续传：单次脚本只处理一批(RETRANS_PAGE 部)，进度页 JS 自动请求下一批，
@@ -276,7 +281,8 @@ function indexTranslate(texts, cb, timeoutMs) {
   const tmo = timeoutMs || TRANS_TIMEOUT_MS;
   const lines = texts.map(function (t, i) { return (i + 1) + '| ' + String(t); }).join('\n');
   const prompt = '把下面每一行文本翻译为' + INDEX_TARGET + '。逐行对应输出，保留每行的 "N| " 编号前缀，' +
-                 '每行只输出该行的译文，不要解释、不要合并行、不要改变行数。\n\n' + lines;
+                 '每行只输出该行的译文，不要解释、不要合并行、不要改变行数。' +
+                 '所有日文（包括片假名专有名词，如 ギリモザ、デジモ、寝取られ 等）都必须译成简体中文，译文中不得保留任何日文假名。\n\n' + lines;
   const body = JSON.stringify({
     model: INDEX_MODEL,
     enable_thinking: false,
@@ -469,6 +475,38 @@ function splitCategoryLine(s, expected) {
   }
   return loose;
 }
+// 分类标签残留日文兜底：模型偶发把片假名专有名词（ギリモザ/デジモ）或同义标签（寝取られ）原样保留，
+//   导致 hasUntranslatedCats 反复命中、状态页一直显示待翻译。提示词已要求全部译成中文，
+//   这里再按词表兜底（整项精确匹配优先，其次按词长子串替换），仍覆盖不到的保留原文。
+const KANA_RE = /[\u3040-\u30ff]/;
+const KANA_LABEL_MAP = {
+  '寝取り・寝取られ・NTR': '寝取/被戴绿帽/NTR',
+  '寝取られ': '被戴绿帽',
+  '寝取り': '寝取',
+  'ギリモザ': '轻度马赛克',
+  'デジモ': '数码马赛克',
+  'スレンダー': '苗条',
+  'お姉さん': '姐姐',
+  '高身長グラマラス': '高挑丰满',
+  'ローション・オイル': '润滑液/精油',
+  'ハイビジョン': '高清',
+  'フルハイビジョン': '全高清',
+  '飲み会・合コン': '酒会/联谊',
+  'パンスト・タイツ': '连裤袜/紧身裤',
+  'メイド': '女仆',
+  'コスプレ': '角色扮演'
+};
+const KANA_LABEL_KEYS = Object.keys(KANA_LABEL_MAP).sort(function (a, b) { return b.length - a.length; });
+function fixKanaLabel(label) {
+  let s = String(label == null ? '' : label).trim();
+  if (!KANA_RE.test(s)) return s;
+  if (KANA_LABEL_MAP[s]) return KANA_LABEL_MAP[s];
+  for (let i = 0; i < KANA_LABEL_KEYS.length; i++) {
+    const k = KANA_LABEL_KEYS[i];
+    if (s.indexOf(k) >= 0) s = s.split(k).join(KANA_LABEL_MAP[k]);
+  }
+  return s;
+}
 // 译文直接固化到 meta 主字段（缓存只保留译文，不再另存原文+译文两份）。
 //   - 写回后删除 _i18n，并标记 _translated=1，避免缓存命中时被重复翻译。
 //   - 未返回/为空的项保留原值（原文），不丢数据。
@@ -485,12 +523,12 @@ function applyTranslated(meta, list, outs) {
         let pi = 0;
         for (let j = 0; j < meta.categories.length; j++) {
           const orig = String(meta.categories[j] == null ? '' : meta.categories[j]).trim();
-          if (orig) meta.categories[j] = parts[pi++];
+          if (orig) meta.categories[j] = fixKanaLabel(parts[pi++]);
         }
       } else if (parts && parts.length && t !== x.text) {
         // 数量不符（模型拆分/合并了标签）：直接用译文项替换整个数组。
         //   回退原文会让该片显示未翻译，且随后 _translated=1 使补翻也不会再处理。
-        meta.categories = parts;
+        meta.categories = parts.map(fixKanaLabel);
       }
     } else if (x.key === 'actors') {
       // 兼容旧调用（现已不收集 actors）：演员名保持原名，不写入译文。
@@ -520,6 +558,7 @@ function translateMetas(metas, cb, timeoutMs, opts) {
   //   刮削不传，仍用 INDEX_BATCH / TRANS_CONCURRENCY 保客户端接收窗口。
   const batchSize = opts.batchSize || (activeTranslateBackend() === 'deepl' ? DEEPL_BATCH : INDEX_BATCH);
   const concurrency = opts.concurrency || TRANS_CONCURRENCY;
+  const maxChars = opts.maxChars || 0; // 仅补翻传入：单请求文本字符上限（0=不限制，刮削保持纯条数分批）
   const now = Date.now();
   const ignoreFailCooldown = !!opts.ignoreFailCooldown; // 手动补翻无视冷却，随时可重试
   const codes = Object.keys(metas).filter(function (c) {
@@ -540,12 +579,14 @@ function translateMetas(metas, cb, timeoutMs, opts) {
   });
   if (!entries.length) return cb();
   const chunks = [];
-  let cur = [], curN = 0;
+  let cur = [], curN = 0, curChars = 0;
   entries.forEach(function (e) {
-    if (cur.length && curN + e.list.length > batchSize) {
-      chunks.push(cur); cur = []; curN = 0;
-    }
-    cur.push(e); curN += e.list.length;
+    let eChars = 0;
+    e.list.forEach(function (x) { eChars += String(x.text).length + 3; }); // 含 "N| " 前缀开销
+    const overN = cur.length && (curN + e.list.length > batchSize);
+    const overC = cur.length && maxChars && (curChars + eChars > maxChars);
+    if (overN || overC) { chunks.push(cur); cur = []; curN = 0; curChars = 0; }
+    cur.push(e); curN += e.list.length; curChars += eChars;
   });
   if (cur.length) chunks.push(cur);
   let left = chunks.length, finished = false, next = 0;
@@ -2653,7 +2694,9 @@ function handleRetranslate() {
     let bok = 0;
     batchCodes.forEach(function (c) {
       const m = metas[c];
-      if (m && m._translated) bok++;
+      // 成功判定用 !needsTranslate：脏缓存原本就带 _translated=1，若请求 504 失败仍会被误计成功；
+      //   只有翻译后不再需要翻译（译文已回填且分类无残留假名）才算成功。
+      if (m && !needsTranslate(m)) bok++;
       if (m) { m._rtAt = st.roundTs; movieSet(c, m); } // 打标落盘，本轮不再重复该条
     });
     st.done += batchCodes.length;
@@ -2674,12 +2717,13 @@ function handleRetranslate() {
   // 看门狗：单批若底层卡住也要给结果页并推进进度，绝不无限挂起。
   later(function () { finish(true); }, RETRANS_WATCHDOG_MS);
   translateMetas(metas, function () { finish(false); },
-    TRANS_TIMEOUT_RETRANS_MS, { batchSize: RETRANS_BATCH, concurrency: RETRANS_CONCURRENCY, ignoreFailCooldown: true });
+    TRANS_TIMEOUT_RETRANS_MS, { batchSize: RETRANS_BATCH, concurrency: RETRANS_CONCURRENCY,
+      maxChars: RETRANS_MAX_CHARS, ignoreFailCooldown: true });
 }
 
 migrateOldCache();
 
-log('v4.9.10 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.11 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
