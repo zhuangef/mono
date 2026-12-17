@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.15 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.16 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,9 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.16：修番号识别截断——extractCodeFromText 正则 \d{2,5} 把 GETCHU-4039073 截成 GETCHU-40390，
+//           去掉数字位数限制（\d+）；normalizeCode 改为字符串归一，不丢长数字/前导 0；
+//           manualCodeFromQuery 无连字符紧凑番号同样取消数字上限。不用重新导入 lplugin。
 //   v4.9.15：修补翻反复失败卡死——v4.9.12 的 _segT 把「原样返回的日文段」也记为已成功段，
 //           下次补翻全部复用导致 0 请求可发、又因含假名判失败，无限循环；现 _segT 只存合格译文，
 //           复用前逐段校验；标题/简介/长段译文统一要求非空且不得残留假名（提示词约束的兜底校验）。
@@ -1084,17 +1087,21 @@ function stripCopySuffix(raw) {
 function normalizeCode(raw) {
   const s = stripCopySuffix(raw).toUpperCase().replace(/[\s_]+/g, '');
   let m = s.match(/^FC2-?(?:PPV-?)?(\d+)$/);
-  if (m) return 'FC2-' + parseInt(m[1], 10);
+  if (m) return 'FC2-' + m[1].replace(/^0+(?=\d)/, '');
   m = s.match(/^(.*?)(\d+)$/);
   if (!m) return null;
   const letters = m[1].replace(/[^A-Z0-9]/g, '').replace(/^\d+/, '');
   if (letters.length < 2 || !/[A-Z]/.test(letters) || NOISE_LETTERS[letters]) return null;
-  return letters + '-' + String(parseInt(m[2], 10)).padStart(3, '0');
+  // 数字按字符串归一（去掉前导 0，不足 3 位补 0），不设位数上限、不走 parseInt，
+  //   避免 GETCHU-4039073 这类 7 位番号被截断/丢精度。
+  const digits = m[2].replace(/^0+(?=\d)/, '');
+  return letters + '-' + (digits.length >= 3 ? digits : digits.padStart(3, '0'));
 }
 function extractCodeFromText(text) {
   if (!text) return null;
   const up = String(text).toUpperCase();
-  const re = /(FC2[-_ ]?(?:PPV[-_ ]?)?\d{5,}|[A-Z0-9]{2,}[-_ ]\d{2,5}|[A-Z]{2,}\d{2,5})/g;
+  // 数字位数不设上限：旧正则 \d{2,5} 会把 GETCHU-4039073 截成 GETCHU-40390 去搜导致 404。
+  const re = /(FC2[-_ ]?(?:PPV[-_ ]?)?\d+|[A-Z0-9]{2,}[-_ ]\d+|[A-Z]{2,}\d+)/g;
   let m;
   while ((m = re.exec(up)) !== null) {
     const code = normalizeCode(m[1]);
@@ -1738,7 +1745,7 @@ function manualCodeFromQuery(query) {
   if (!/\d/.test(norm)) return null;
   if (/^[A-Z]{3,12}-(?:19|20)\d{2}$/.test(norm)) return null; // Shinjuku-2009 之类
   const hasDash = norm.indexOf('-') >= 0;
-  const compact = /^[A-Z]{2,8}\d{2,6}$/.test(norm);
+  const compact = /^[A-Z]{2,8}\d+$/.test(norm);
   if (!hasDash && !compact) return null;
   const code = normalizeCode(norm);
   if (!code) return null;
@@ -2904,7 +2911,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.9.15 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.16 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
