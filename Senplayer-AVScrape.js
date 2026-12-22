@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.18 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.19 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,8 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.19：清缓存/补翻入口也去掉 javdb-cookie 前缀——/clear、/retrans 直接挂在 javdb.com 下；
+//           旧 /javdb-cookie/(clear|retrans) 不再接管。需重新导入 lplugin。
 //   v4.9.18：取消旧状态页地址兼容，仅 https://javdb.com/status 生效（/javdb-cookie/status 不再接管）。
 //   v4.9.17：精简状态页——状态页地址改为 https://javdb.com/status；
 //           删除顶部蓝色说明；后端名精简为 cloady / render；表格值去掉括号附加说明；
@@ -250,7 +252,7 @@ const CACHE_UNLIMITED = true;
 //   给一个 10 年的有限值，避免 Infinity/undefined 参与时间运算写坏响应体。
 const CACHE_TTL_MS = 3650 * 24 * 3600 * 1000;
 const WATCHDOG_MS = 108000;
-const NEW_BASE = 'https://javdb.com/javdb-cookie';        // 控制页入口（javdb 永久域名，Safari 可打开）
+const NEW_BASE = 'https://javdb.com';                     // 控制页入口（javdb 永久域名，Safari 可打开）
 const STATUS_URL = 'https://javdb.com/status';            // 状态页地址（精简后入口）
 
 // 运行时状态（进程内，不跨脚本执行）
@@ -2929,7 +2931,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.9.18 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.19 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
@@ -2952,9 +2954,12 @@ if (reqUrl.indexOf('/api/scrape/v1/match/batch') >= 0) {
 } else if (isManualSearch || isManualMedia) {
   log((isManualSearch ? 'manual search' : 'manual media') + ' HIT | node=' + _hitHost + ' | stage=' + (hasResp ? 'response' : 'request'));
 }
-const _isStatusUrl = /^https?:\/\/javdb\.com\/status(?:[?#/]|$)/i.test(reqUrl);
-const _cm = reqUrl.match(/\/javdb-cookie\/(clear|retrans)/);
-const ctrlPath = _isStatusUrl ? 'status' : (_cm ? _cm[1] : '');
+const _isJavdbPage = function (p) {
+  return new RegExp('^https?://javdb\\.com/' + p + '(?:[?#/]|$)', 'i').test(reqUrl);
+};
+const ctrlPath = _isJavdbPage('status') ? 'status' :
+  _isJavdbPage('clear') ? 'clear' :
+  _isJavdbPage('retrans') ? 'retrans' : '';
 if (ctrlPath === 'status') {
   handleStatus();
 } else if (ctrlPath === 'clear') {
