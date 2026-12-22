@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.17 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.18 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,7 +10,8 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
-//   v4.9.17：精简状态页——状态页地址改为 https://javdb.com/status（旧 /javdb-cookie/status 仍兼容）；
+//   v4.9.18：取消旧状态页地址兼容，仅 https://javdb.com/status 生效（/javdb-cookie/status 不再接管）。
+//   v4.9.17：精简状态页——状态页地址改为 https://javdb.com/status；
 //           删除顶部蓝色说明；后端名精简为 cloady / render；表格值去掉括号附加说明；
 //           「清空缓存（强制重新刮削）」→「清空缓存」；删除底部一键补翻长说明。
 //           新增 /status 匹配规则，需重新导入 lplugin。
@@ -2928,7 +2929,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.9.17 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.18 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
@@ -2952,7 +2953,7 @@ if (reqUrl.indexOf('/api/scrape/v1/match/batch') >= 0) {
   log((isManualSearch ? 'manual search' : 'manual media') + ' HIT | node=' + _hitHost + ' | stage=' + (hasResp ? 'response' : 'request'));
 }
 const _isStatusUrl = /^https?:\/\/javdb\.com\/status(?:[?#/]|$)/i.test(reqUrl);
-const _cm = reqUrl.match(/\/javdb-cookie\/(status|clear|retrans)/);
+const _cm = reqUrl.match(/\/javdb-cookie\/(clear|retrans)/);
 const ctrlPath = _isStatusUrl ? 'status' : (_cm ? _cm[1] : '');
 if (ctrlPath === 'status') {
   handleStatus();
