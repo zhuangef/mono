@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.16 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.17 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,10 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.17：精简状态页——状态页地址改为 https://javdb.com/status（旧 /javdb-cookie/status 仍兼容）；
+//           删除顶部蓝色说明；后端名精简为 cloady / render；表格值去掉括号附加说明；
+//           「清空缓存（强制重新刮削）」→「清空缓存」；删除底部一键补翻长说明。
+//           新增 /status 匹配规则，需重新导入 lplugin。
 //   v4.9.16：修番号识别截断——extractCodeFromText 正则 \d{2,5} 把 GETCHU-4039073 截成 GETCHU-40390，
 //           去掉数字位数限制（\d+）；normalizeCode 改为字符串归一，不丢长数字/前导 0；
 //           manualCodeFromQuery 无连字符紧凑番号同样取消数字上限。不用重新导入 lplugin。
@@ -246,6 +250,7 @@ const CACHE_UNLIMITED = true;
 const CACHE_TTL_MS = 3650 * 24 * 3600 * 1000;
 const WATCHDOG_MS = 108000;
 const NEW_BASE = 'https://javdb.com/javdb-cookie';        // 控制页入口（javdb 永久域名，Safari 可打开）
+const STATUS_URL = 'https://javdb.com/status';            // 状态页地址（精简后入口）
 
 // 运行时状态（进程内，不跨脚本执行）
 let _lastReqAt = 0;
@@ -844,10 +849,16 @@ function markBackendOK(server) {
   const st = backendState();
   if (st[server]) { delete st[server]; storeWrite(BACKEND_STATE_KEY, st); log('backend RECOVERED | ' + server); }
 }
+function backendShortName(cfg) {
+  const s = String((cfg && cfg.server) || '');
+  if (/cloady/i.test(s)) return 'cloady';
+  if (/render/i.test(s)) return 'render';
+  return s.replace(/^https?:\/\//, '').split('.')[0].slice(0, 12);
+}
 function backendLabel() {
   const st = backendState(), now = Date.now();
-  return MT_SERVERS.map(function (c, i) {
-    return '#' + (i + 1) + (backendAvailable(c, st, now) ? 'OK' : 'COOLING') + ':' + c.server.replace(/^https?:\/\//, '').slice(0, 28);
+  return MT_SERVERS.map(function (c) {
+    return backendShortName(c) + (backendAvailable(c, st, now) ? ':OK' : ':COOLING');
   }).join(' | ');
 }
 
@@ -2687,9 +2698,18 @@ function handleResponse() {
 }
 
 // ============ 控制页（由 LOON 直接返回，Safari 可打开） ============
+function stripParenContent(v) {
+  let s = String(v == null ? '' : v);
+  for (let i = 0; i < 4; i++) {
+    const t = s.replace(/（[^（）]*）/g, '').replace(/\([^()]*\)/g, '');
+    if (t === s) break;
+    s = t;
+  }
+  return s.replace(/<span[^>]*>\s*<\/span>/g, '').replace(/^[\s　]+|[\s　]+$/g, '');
+}
 function statusRow(k, v) {
   return '<tr><td style="padding:6px 10px;border:1px solid #ddd;background:#fafafa;white-space:nowrap">' + k +
-         '</td><td style="padding:6px 10px;border:1px solid #ddd;word-break:break-all">' + v + '</td></tr>';
+         '</td><td style="padding:6px 10px;border:1px solid #ddd;word-break:break-all">' + stripParenContent(v) + '</td></tr>';
 }
 function handleStatus() {
   const idx = storeRead(CACHE_INDEX_KEY) || [];
@@ -2711,8 +2731,6 @@ function handleStatus() {
   const body = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<title>MetaTube 刮削状态</title></head><body style="font:15px -apple-system;padding:20px;line-height:1.7;max-width:680px">' +
     '<h2>MetaTube 刮削状态</h2>' +
-    '<p style="padding:10px;border-radius:8px;background:#e3f2fd">刮削源为 <b>MetaTube Server</b>：' +
-    MT_SERVERS.length + ' 个后端自动故障切换。演员头像来自 Gfriends。</p>' +
     '<table style="border-collapse:collapse;width:100%"><tbody>' +
     statusRow('后端状态', backendLabel()) +
     statusRow('搜索源', MT_FALLBACK ? (MT_PROVIDER || '服务端默认（跨源优先级）') : (MT_PROVIDER || '指定源未设置')) +
@@ -2735,10 +2753,9 @@ function handleStatus() {
     (translateEnabled() ? '<a href="' + NEW_BASE + '/retrans">🔁 一键补翻' + (nRetrans ? '（' + nRetrans + ' 部）' : '') + '</a>　·　' : '') +
     (translateEnabled() && rtsActive ? '<a href="' + NEW_BASE + '/retrans?auto=1">▶ 继续补翻（' +
       (rts.done + '/' + rts.total) + '）</a>　·　' : '') +
-    '<a href="' + NEW_BASE + '/clear">🗑️ 清空缓存（强制重新刮削）</a>　·　' +
-    '<a href="' + NEW_BASE + '/status">刷新状态</a></p>' +
-    (translateEnabled() ? '<p style="color:#888;font-size:13px">一键补翻：把所有未翻译的影片（刮削时关翻译的、翻译失败保留原文的）分批翻译并写入缓存，自动逐批续传直到补完，成功后下次打开即为中文，无需重新刮削。' +
-      (rtsActive ? ' <b style="color:#e65100">上次进度 ' + rts.done + '/' + rts.total + '，点「继续补翻」从断点续传。</b>' : '') + '</p>' : '') +
+    '<a href="' + NEW_BASE + '/clear">🗑️ 清空缓存</a>　·　' +
+    '<a href="' + STATUS_URL + '">刷新状态</a></p>' +
+    (translateEnabled() && rtsActive ? '<p style="color:#888;font-size:13px"><b style="color:#e65100">上次进度 ' + rts.done + '/' + rts.total + '，点「继续补翻」从断点续传。</b></p>' : '') +
     '<p style="color:#888;font-size:13px">本页由 LOON 在请求阶段直接返回，不会真正访问该网站。</p>' +
     '</body></html>';
   return $done({ response: { status: 200,
@@ -2776,7 +2793,7 @@ function handleClearCache() {
       '<body style="font:16px -apple-system;padding:24px"><h2>缓存已清空</h2>' +
       '<p>影片、演员头像与暂存记录均已清除，回到 SenPlayer 重新刮削即可重新获取数据。</p>' +
       '<p style="color:#888;font-size:13px">手动匹配的身份映射已保留（不再随缓存清除），已手动匹配的影片不会被清空。</p>' +
-      '<p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>' } });
+      '<p><a href="' + STATUS_URL + '">查看状态</a></p></body></html>' } });
 }
 // 一键补翻——把缓存里未翻译(!_translated)的条目重新翻译并写回。
 // 本轮补翻候选：未翻译、有可译内容、且本轮(_rtAt)未处理过的条目。
@@ -2815,9 +2832,9 @@ function retransPage(title, color, st, batchMsg, nextUrl) {
   const stat = '总进度 <b>' + st.done + ' / ' + st.total + '</b>　·　成功 ' + st.ok +
     '　·　失败 ' + st.fail + '　·　剩余 ' + Math.max(0, st.total - st.done) + '<br>' + (batchMsg || '');
   const nav = nextUrl
-    ? '<p style="color:#888;font-size:12px">自动续传中，即将处理下一批…　<a href="' + NEW_BASE + '/status">⏸ 暂停</a></p>' +
+    ? '<p style="color:#888;font-size:12px">自动续传中，即将处理下一批…　<a href="' + STATUS_URL + '">⏸ 暂停</a></p>' +
       '<script>setTimeout(function(){location.href="' + nextUrl + '"},1500);</script>'
-    : '<p><a href="' + NEW_BASE + '/status">查看状态</a></p>';
+    : '<p><a href="' + STATUS_URL + '">查看状态</a></p>';
   return RETRANS_HTML_HEAD + '<h2 style="color:' + color + '">' + title + '</h2>' + bar +
     '<p>' + stat + '</p>' + nav + '</body></html>';
 }
@@ -2836,7 +2853,7 @@ function handleRetranslate() {
 
   const noItemsHtml = RETRANS_HTML_HEAD +
     '<h2 style="color:#2e7d32">没有待翻译条目</h2><p>缓存里没有未翻译的影片（都已翻译或无可翻译内容）。</p>' +
-    '<p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>';
+    '<p><a href="' + STATUS_URL + '">查看状态</a></p></body></html>';
 
   let st = storeRead(RETRANS_STATE_KEY);
   const stale = !st || Date.now() - (st.ts || 0) > 86400000;
@@ -2869,7 +2886,7 @@ function handleRetranslate() {
     storeDelete(RETRANS_STATE_KEY);
     return respond(RETRANS_HTML_HEAD + '<h2 style="color:#2e7d32">补翻完成</h2><p>全部 ' + st.total + ' 部已处理' +
       (st.fail ? '，其中 ' + st.fail + ' 部失败保留原文，可再点一次「一键补翻」重试' : '，已全部写入译文缓存') +
-      '。</p><p><a href="' + NEW_BASE + '/status">查看状态</a></p></body></html>');
+      '。</p><p><a href="' + STATUS_URL + '">查看状态</a></p></body></html>');
   }
   const metas = {};
   batchCodes.forEach(function (c) { const m = movieGet(c); if (m) { m._rtAt = st.roundTs; metas[c] = m; } });
@@ -2911,7 +2928,7 @@ function handleRetranslate() {
 
 migrateOldCache();
 
-log('v4.9.16 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
+log('v4.9.17 loaded | backends=' + MT_SERVERS.length + ' [' + backendLabel() + ']' +
     ' | provider=' + (MT_PROVIDER || 'DEFAULT') +
     ' | fallback=' + (MT_FALLBACK ? 'ON' : 'OFF') + ' | actorAvatar=' + (MT_ACTOR_AVATAR ? 'ON' : 'OFF') +
     ' | translate=' + (activeTranslateBackend() === 'index' ? INDEX_MODEL + '→' + DEEPL_TARGET :
@@ -2934,8 +2951,9 @@ if (reqUrl.indexOf('/api/scrape/v1/match/batch') >= 0) {
 } else if (isManualSearch || isManualMedia) {
   log((isManualSearch ? 'manual search' : 'manual media') + ' HIT | node=' + _hitHost + ' | stage=' + (hasResp ? 'response' : 'request'));
 }
+const _isStatusUrl = /^https?:\/\/javdb\.com\/status(?:[?#/]|$)/i.test(reqUrl);
 const _cm = reqUrl.match(/\/javdb-cookie\/(status|clear|retrans)/);
-const ctrlPath = _cm ? _cm[1] : '';
+const ctrlPath = _isStatusUrl ? 'status' : (_cm ? _cm[1] : '');
 if (ctrlPath === 'status') {
   handleStatus();
 } else if (ctrlPath === 'clear') {
