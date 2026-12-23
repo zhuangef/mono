@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.19 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.20 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,10 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.20：译文假名校验改为分级——不再「含任何假名即失败」；允许中文句中夹带原文已有的
+//           短假名专有名词/人名（つむぎ、かなめ、あやみ旬果、晶エリー、阿チージョ）及长音符「ー」，
+//           仍拦截空译文、原样返回、模型自写日文、假名占比过高/过长假名串。
+//           解决 6 部补翻一直失败（模型稳定保留人名假名）。不用重新导入 lplugin。
 //   v4.9.19：清缓存/补翻入口也去掉 javdb-cookie 前缀——/clear、/retrans 直接挂在 javdb.com 下；
 //           旧 /javdb-cookie/(clear|retrans) 不再接管。需重新导入 lplugin。
 //   v4.9.18：取消旧状态页地址兼容，仅 https://javdb.com/status 生效（/javdb-cookie/status 不再接管）。
@@ -563,13 +567,39 @@ function fixKanaLabel(label) {
   }
   return s;
 }
-// 标题/简介/长段译文是否合格：非空，且不得残留任何假名（提示词要求全译中文、不得保留假名）。
-//   v4.9.14 只拦「与原文字符串完全相同」，模型若漏翻半段或只翻一部分仍会蒙混过关并被缓存，
-//   这里统一收紧：含假名即判失败，避免半截日文固化或 _segT 把未翻原段当成功段复用。
+// 标题/简介/长段译文是否合格（分级校验，v4.9.20）：
+//   · 空译文 → 失败；
+//   · 不含假名 → 通过（中文/英文等）；
+//   · 含假名时不再一票否决：人名/专有名词（つむぎ、あやみ旬果、晶エリー、长音符ー 等）
+//     模型常保留原文假名，若整句已中文为主仍应视为翻译成功（v4.9.14 的「含假名即失败」会让
+//     这类条目补翻永远失败、状态页一直待翻译）。
+//   · 仅当译文明显未翻/半截日文时判失败：与原文相同、假名串不在原文中（模型自写的日文助词/词尾）、
+//     中文字符过少、单个假名串过长（>6）、假名占比过高（>25%）。
+const KANA_RUN_RE = /[\u3040-\u309F\u30A0-\u30FA\u30FC-\u30FF]+/g;
 function translatedTextOk(orig, out) {
+  const o = String(orig == null ? '' : orig).trim();
   const t = String(out == null ? '' : out).trim();
   if (!t) return false;
-  if (KANA_RE.test(t)) return false; // 分类不经此函数（分类另走 fixKanaLabel 兜底）
+  if (!KANA_RE.test(t)) return true; // 分类不经此函数（分类另走 fixKanaLabel 兜底）
+  if (o && t === o) return false; // 原样返回原文
+  const runs = t.match(KANA_RUN_RE) || [];
+  let kana = 0, maxRun = 0;
+  for (let i = 0; i < runs.length; i++) {
+    const r = runs[i];
+    // 残留假名必须来自原文：模型自行写出的日文助词/词尾（です/ます 等）判失败
+    if (o.indexOf(r) < 0) return false;
+    kana += r.length;
+    if (r.length > maxRun) maxRun = r.length;
+  }
+  let cjk = 0;
+  for (let i = 0; i < t.length; i++) {
+    const c = t.charCodeAt(i);
+    if (c >= 0x4E00 && c <= 0x9FFF) cjk++;
+  }
+  if (cjk < 4) return false; // 中文过少：原样/半截日文（如「タ标题」「说明文です」）
+  if (maxRun > 6) return false; // 单个日文假名串过长，属于句子而非专有名词
+  const total = t.replace(/\s/g, '').length;
+  if (total && kana / total > 0.25) return false; // 假名占比过高 = 半截日文
   return true;
 }
 // 译文直接固化到 meta 主字段（缓存只保留译文，不再另存原文+译文两份）。
