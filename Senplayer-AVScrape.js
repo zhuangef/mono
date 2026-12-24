@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.20 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.21 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,10 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.21：summary 不再翻译、也不再写入 SenPlayer 简介（overview 恒为空）；
+//           移除 translatedTextOk 校验相关代码及长简介拆段/分段缓存(_segT)/重试逻辑，
+//           翻译仅保留 title 与 categories，失败只按请求失败/超时/空译文判定（分类残留假名仍由
+//           needsTranslate 复核回滚）。不用重新导入 lplugin。
 //   v4.9.20：译文假名校验改为分级——不再「含任何假名即失败」；允许中文句中夹带原文已有的
 //           短假名专有名词/人名（つむぎ、かなめ、あやみ旬果、晶エリー、阿チージョ）及长音符「ー」，
 //           仍拦截空译文、原样返回、模型自写日文、假名占比过高/过长假名串。
@@ -184,12 +188,6 @@ const TRANS_CONCURRENCY = 10;         // 同时发出的翻译请求数（刮削
 const TRANS_MIN_GAP_MS = 120;         // 相邻翻译请求最小间隔
 const TRANS_TIMEOUT_MS = 30000;       // 刮削主链路单次翻译超时（30s；失败/超时立即回原文、不重试）
 const TRANS_FAIL_COOLDOWN_MS = 3 * 60 * 1000; // 翻译失败冷却 3 分钟：期间刮削重试跳过该条目，避免同一失败片反复卡超时
-// 超长文本（简介/标题）拆段送翻：单段字符上限。B站翻译网关对单请求输出长度敏感，
-//   整段 700~2500 字简介经 35B 模型生成译文常超过网关时限返回 504；按句切成 ≤120 字段
-//   分别送翻（每请求 3 段），输出短、返回快，全部成功后再按序拼回完整译文。
-const TRANS_SEG_CHARS = 120;          // 长文本单段字符上限（实测单行 ~120 字 5~10s 稳定返回）
-const TRANS_LONG_BATCH = 1;           // 拆段文本每请求仅 1 段：多段合并会让模型单次输出翻倍（实测 3 段≈29s 贴网关 30s 超时线，频繁 504）
-const TRANS_LONG_RETRY = 2;           // 补翻长段失败重试次数（B站网关 504 是随机波动：同一段重试通常几秒即成功）
 const TRANS_TIMEOUT_RETRANS_MS = 60000; // 状态页「一键补翻」单次翻译超时（60s；不占客户端接收窗口，放宽以提升补翻成功率）
 // 「一键补翻」专用吞吐：补翻不占 SenPlayer 接收窗口（独立状态页，需重新导入 lplugin 使 timeout=300 生效）。
 //   批次与刮削一致用 6 条/请求（合并分类后约 2 部/请求，单请求 ~800 字符，避免 B站网关 504），
@@ -447,45 +445,11 @@ function deeplTranslate(texts, cb, timeoutMs) {
   later(send, slot - now);
 }
 
-// summary 含换行/HTML 时压成单行：中日文断行直接接上、西文断行补空格、<br> 去掉。
-// 抽成共用函数——收集翻译与最终显示都走它，保证「送翻的文本」与「显示的文本」
-//   是同一份压平结果（译文回填后再次调用幂等，不会二次改变）。
-function flattenSummary(s) {
-  return String(s == null ? '' : s).trim()
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/[ \t]*[\r\n\u2028\u2029]+[ \t]*/g, function (m, offset, str) {
-      const prev = str.charAt(offset - 1), next = str.charAt(offset + m.length);
-      if (!prev || !next) return '';
-      return /[\u3000-\u9fff\uff00-\uffef]/.test(prev) || /[\u3000-\u9fff\uff00-\uffef]/.test(next) ? '' : ' ';
-    })
-    .trim();
-}
-// 超长文本按句拆段：≤TRANS_SEG_CHARS 原样返回；否则在窗口后半段找最近的分句/句末标点切，
-//   找不到标点才硬切。用 code point 切分避免截断代理对。
-function splitLongText(s) {
-  const t = String(s == null ? '' : s).trim();
-  const chars = Array.from(t);
-  if (chars.length <= TRANS_SEG_CHARS) return t ? [t] : [];
-  const out = [];
-  let start = 0;
-  while (chars.length - start > TRANS_SEG_CHARS) {
-    let cut = start + TRANS_SEG_CHARS;
-    const minCut = start + Math.min(TRANS_SEG_CHARS, Math.max(30, Math.floor(TRANS_SEG_CHARS / 2)));
-    for (let i = cut; i > minCut; i--) {
-      if (/[。！？!?；;、，,]/.test(chars[i - 1])) { cut = i; break; }
-    }
-    out.push(chars.slice(start, cut).join(''));
-    start = cut;
-  }
-  if (start < chars.length) out.push(chars.slice(start).join(''));
-  return out.filter(function (x) { return x.trim(); });
-}
 // 从 meta 收集需要翻译的短文本，保留位置以便回填。
+//   · 只翻译 title 与 categories：summary 不再翻译（也不写入 SenPlayer 简介）。
 //   · 移除 director / actors —— 这两类译文在 buildEntity 里从未被读取（演员栏/导演栏
 //     按历史设计保留原名），送去翻译只是白上传+耗额度，故不再收集。
 //   · 移除 studio / series —— 片商与系列保留原名，不再翻译（减少上传与耗时）。
-//   · 新增 summary（简介正文）—— 先压成单行，避免内嵌换行破坏 index 的「N| 逐行锚定」
-//     （一条多行文本会被当成多条、导致译文错位/丢失）。
 //   · categories 合并为一行（• 分隔）—— 减少每部片条目数，让一个 chunk 能装多部片，
 //     翻译请求数下降（翻译后按分隔符拆回原数组）。
 // 已标记翻译(_translated=1) 但分类标签仍含日文假名的存量脏缓存：
@@ -503,11 +467,10 @@ function collectTranslatable(meta) {
     const s = String(val == null ? '' : val).trim();
     if (s) out.push({ key: key, idx: idx, text: s });
   };
-  // 存量脏缓存（已翻译但分类残留日文）只补翻分类行，title/summary 已是中文不再送翻。
+  // 存量脏缓存（已翻译但分类残留日文）只补翻分类行，title 已是中文不再送翻。
   const onlyCats = !!meta._translated && hasUntranslatedCats(meta);
   if (!onlyCats) {
     add('title', -1, meta.title);
-    add('summary', -1, flattenSummary(meta.summary));
   }
   // 分类标签合并成一行（• 分隔）翻译：每部片待译条目从 ~10 条降到 3 条，
   //   一个 chunk 可装多部片，减少翻译请求数（避免 10 部各发 1 个请求超过并发上限被拆波）。
@@ -567,41 +530,6 @@ function fixKanaLabel(label) {
   }
   return s;
 }
-// 标题/简介/长段译文是否合格（分级校验，v4.9.20）：
-//   · 空译文 → 失败；
-//   · 不含假名 → 通过（中文/英文等）；
-//   · 含假名时不再一票否决：人名/专有名词（つむぎ、あやみ旬果、晶エリー、长音符ー 等）
-//     模型常保留原文假名，若整句已中文为主仍应视为翻译成功（v4.9.14 的「含假名即失败」会让
-//     这类条目补翻永远失败、状态页一直待翻译）。
-//   · 仅当译文明显未翻/半截日文时判失败：与原文相同、假名串不在原文中（模型自写的日文助词/词尾）、
-//     中文字符过少、单个假名串过长（>6）、假名占比过高（>25%）。
-const KANA_RUN_RE = /[\u3040-\u309F\u30A0-\u30FA\u30FC-\u30FF]+/g;
-function translatedTextOk(orig, out) {
-  const o = String(orig == null ? '' : orig).trim();
-  const t = String(out == null ? '' : out).trim();
-  if (!t) return false;
-  if (!KANA_RE.test(t)) return true; // 分类不经此函数（分类另走 fixKanaLabel 兜底）
-  if (o && t === o) return false; // 原样返回原文
-  const runs = t.match(KANA_RUN_RE) || [];
-  let kana = 0, maxRun = 0;
-  for (let i = 0; i < runs.length; i++) {
-    const r = runs[i];
-    // 残留假名必须来自原文：模型自行写出的日文助词/词尾（です/ます 等）判失败
-    if (o.indexOf(r) < 0) return false;
-    kana += r.length;
-    if (r.length > maxRun) maxRun = r.length;
-  }
-  let cjk = 0;
-  for (let i = 0; i < t.length; i++) {
-    const c = t.charCodeAt(i);
-    if (c >= 0x4E00 && c <= 0x9FFF) cjk++;
-  }
-  if (cjk < 4) return false; // 中文过少：原样/半截日文（如「タ标题」「说明文です」）
-  if (maxRun > 6) return false; // 单个日文假名串过长，属于句子而非专有名词
-  const total = t.replace(/\s/g, '').length;
-  if (total && kana / total > 0.25) return false; // 假名占比过高 = 半截日文
-  return true;
-}
 // 译文直接固化到 meta 主字段（缓存只保留译文，不再另存原文+译文两份）。
 //   - 写回后删除 _i18n，并标记 _translated=1，避免缓存命中时被重复翻译。
 //   - 未返回/为空的项保留原值（原文），不丢数据。
@@ -628,7 +556,7 @@ function applyTranslated(meta, list, outs) {
     } else if (x.key === 'actors') {
       // 兼容旧调用（现已不收集 actors）：演员名保持原名，不写入译文。
     } else {
-      meta[x.key] = t; // title / summary
+      meta[x.key] = t; // title
     }
   });
   if (meta._i18n) delete meta._i18n;
@@ -654,13 +582,12 @@ function translateMetas(metas, cb, timeoutMs, opts) {
   const batchSize = opts.batchSize || (activeTranslateBackend() === 'deepl' ? DEEPL_BATCH : INDEX_BATCH);
   const concurrency = opts.concurrency || TRANS_CONCURRENCY;
   const maxChars = opts.maxChars || 0; // 仅补翻传入：单请求文本字符上限（0=不限制，刮削保持纯条数分批）
-  const longRetry = opts.longRetry || 0; // 长段（拆段）失败重试次数：仅补翻传入，刮削为 0 保客户端窗口
   const now = Date.now();
   const ignoreFailCooldown = !!opts.ignoreFailCooldown; // 手动补翻无视冷却，随时可重试
   const codes = Object.keys(metas).filter(function (c) {
     const m = metas[c];
     // 跳过已固化译文的条目（_translated）。旧缓存虽带 _i18n 但主字段仍是
-    //   原文，需重新翻译一次把译文固化到主字段并删除 _i18n（顺带补上 summary 译文）。
+    //   原文，需重新翻译一次把译文固化到主字段并删除 _i18n。
     //   例外：已标记已翻译但分类仍残留日文（历史拆分回退）的脏缓存要重新纳入，只重翻分类行。
     if (!needsTranslate(m)) return false;
     // 失败冷却期内跳过：避免某条目稳定 504 时，每次 match/batch 重试都再等超时。
@@ -674,30 +601,13 @@ function translateMetas(metas, cb, timeoutMs, opts) {
     if (list.length) entries.push({ code: code, list: list });
   });
   if (!entries.length) return cb();
-  // 展开为翻译行任务：长文本（简介/长标题）拆段成多条短行，分别打包送入不同请求，
-  //   避免整段长简介一次送翻产生长输出 → B站网关 504；分类行不拆（需保持 • 结构整体拆回）。
-  const normalTasks = [], longTasks = [];
+  // 展开为翻译行任务：只翻译标题与分类（分类合并为一行），均为短文本，不再拆段。
+  const tasks = [];
   entries.forEach(function (e) {
-    const meta = metas[e.code];
     e.ok = true;
     e.list.forEach(function (x) {
-      const segs = (x.key === 'categories') ? [x.text] : splitLongText(x.text);
-      x._segs = segs.length ? segs : [x.text];
-      x._outs = new Array(x._segs.length);
-      // 长简介分段增量：上次已成功的段（meta._segT）直接复用，本次只送缺失段。
-      //   旧版会把「原样返回的日文段」也存进 _segT，导致后续每次都被当成已翻、无请求可发却又判失败，
-      //   永远卡死；这里复用前逐段校验，不合格的当缺失段重新送翻。
-      if (x.key === 'summary' && x._segs.length > 1 && meta &&
-          Array.isArray(meta._segT) && meta._segT.length === x._segs.length) {
-        for (let i = 0; i < x._segs.length; i++) {
-          if (translatedTextOk(x._segs[i], meta._segT[i])) x._outs[i] = String(meta._segT[i]).trim();
-        }
-      }
-      x._segs.forEach(function (seg, si) {
-        if (x._outs[si] != null) return;
-        const tk = { e: e, x: x, si: si, text: seg, long: x._segs.length > 1 };
-        (tk.long ? longTasks : normalTasks).push(tk);
-      });
+      x._out = null;
+      tasks.push({ e: e, x: x, text: x.text });
     });
   });
   const chunks = [];
@@ -712,72 +622,32 @@ function translateMetas(metas, cb, timeoutMs, opts) {
     });
     if (cur.length) chunks.push(cur);
   };
-  pack(normalTasks, batchSize, maxChars);
-  // 拆段任务单独打包：每请求仅 1 段（实测多段合并会让单次生成时间翻倍、贴近网关 30s 上限）。
-  pack(longTasks, Math.min(batchSize, TRANS_LONG_BATCH), maxChars);
+  pack(tasks, batchSize, maxChars);
   let left = chunks.length, finished = false, next = 0;
   const done = function () { if (!finished) { finished = true; cb(); } };
-  // 全部 chunk 返回后统一回填（同一部片的字段/分段可能分布在多个请求里）：
-  //   · 全部条目每段都有非空译文 → applyTranslated 固化译文并写缓存；
-  //   · 任一段失败/漏译（空译文，或长段译文与原文完全相同仍含假名）→ 整部按失败处理：
-  //     保留原文、写失败冷却时间戳，不置 _translated，避免把半截日文固化进缓存；
-  //   · 失败时长简介已成功的段写入 meta._segT（分段增量），下次补翻只补缺失段。
+  // 全部 chunk 返回后统一回填（同一部片的标题/分类可能分布在多个请求里）：
+  //   · 全部条目都有非空译文 → applyTranslated 固化译文并写缓存；
+  //   · 任一请求失败/超时/漏译（空译文）→ 整部按失败处理：保留原文、写失败冷却时间戳，
+  //     不置 _translated，避免把未翻译内容固化进缓存；
+  //   · 回填后再用 needsTranslate 复核（分类拆分后仍残留假名等），未通过则回滚原文。
   const flushEntries = function () {
     const failAt = Date.now();
     let nFail = 0;
-    // 单条译文校验：空译文、原文含假名却原样返回、分类拆分后仍残留假名（fixKanaLabel 兜底后），
-    //   一律判失败——避免 200 但实际没翻的内容写进缓存并标 _translated=1。
-    const validOut = function (meta, x, t) {
-      const orig = String(x.text == null ? '' : x.text).trim();
-      const tr = String(t == null ? '' : t).trim();
-      if (!tr) return false;
-      if (x.key === 'categories') {
-        const expected = x.parts || (Array.isArray(meta.categories) ? meta.categories.length : 0);
-        const parts = splitCategoryLine(tr, expected);
-        if (!parts || !parts.length) return false;
-        // 分类：拆分后逐项过 fixKanaLabel 兜底，仍残留假名（模型原样保留且词表未覆盖）才判失败。
-        if (parts.some(function (p) { return KANA_RE.test(fixKanaLabel(p)); })) return false;
-        return true;
-      }
-      return translatedTextOk(orig, tr);
-    };
     entries.forEach(function (e) {
       const meta = metas[e.code];
       if (!meta) return;
       let ok = e.ok !== false;
       const outs = [];
-      let segsDone = null;
       e.list.forEach(function (x) {
-        const segs = x._segs || [x.text];
-        const got = x._outs || [];
-        if (x.key === 'summary' && segs.length > 1) {
-          segsDone = [];
-          for (let i = 0; i < segs.length; i++) {
-            // 只把「合格译文」记为已成功段：原样返回的日文/残留假名段不算，下次重翻
-            const gv = got[i];
-            segsDone.push(translatedTextOk(segs[i], gv) ? String(gv).trim() : '');
-          }
-        }
-        let bad = false;
-        if (x.key === 'categories') {
-          const g0 = got[0];
-          if (g0 == null || String(g0).trim() === '') bad = true;
-        } else {
-          for (let i = 0; i < segs.length; i++) {
-            if (!translatedTextOk(segs[i], got[i])) { bad = true; break; }
-          }
-        }
-        if (bad) { ok = false; return; }
-        const joined = segs.length > 1 ? got.join('') : got[0];
-        if (!validOut(meta, x, joined)) { ok = false; return; }
-        outs.push(joined);
+        const v = x._out == null ? '' : String(x._out).trim();
+        if (!v) { ok = false; return; }
+        outs.push(v);
       });
       let applied = false;
       if (ok && outs.length === e.list.length) {
         // 回填前快照，applyTranslated 后复核 needsTranslate；仍为 true 就回滚，不落脏缓存。
         const snap = {
           title: meta.title,
-          summary: meta.summary,
           categories: Array.isArray(meta.categories) ? meta.categories.slice() : meta.categories,
           translated: Object.prototype.hasOwnProperty.call(meta, '_translated') ? meta._translated : undefined,
           failAt: Object.prototype.hasOwnProperty.call(meta, '_transFailAt') ? meta._transFailAt : undefined
@@ -788,19 +658,16 @@ function translateMetas(metas, cb, timeoutMs, opts) {
         } else {
           log('translate verify failed for ' + e.code + ' (rollback to original)');
           meta.title = snap.title;
-          meta.summary = snap.summary;
           meta.categories = snap.categories;
           if (snap.translated === undefined) delete meta._translated; else meta._translated = snap.translated;
           if (snap.failAt === undefined) delete meta._transFailAt; else meta._transFailAt = snap.failAt;
         }
       }
       if (applied) {
-        if (meta._segT) delete meta._segT; // 整部完成：清掉分段增量缓存
+        if (meta._segT) delete meta._segT; // 清掉旧版长简介分段缓存残留
         movieSet(e.code, meta); // 译文随分片缓存，下次刮削零请求
       } else {
         nFail++;
-        // 已成功的长简介段写回分片，下次只补缺失段，不重复送已翻片段
-        if (segsDone && segsDone.some(function (v) { return v; })) meta._segT = segsDone;
         meta._transFailAt = failAt;
         movieSet(e.code, meta);
       }
@@ -816,32 +683,24 @@ function translateMetas(metas, cb, timeoutMs, opts) {
     if (next >= chunks.length) return;
     const chunk = chunks[next++];
     const texts = chunk.map(function (tk) { return tk.text; });
-    const isLong = !!(chunk[0] && chunk[0].long);
-    const attempt = function (tries) {
-      translateTexts(texts, function (outs) {
-        if (!outs && isLong && tries < longRetry) {
-          // 长段 504 多为 B站网关随机波动：同一段稍后重试（仅补翻开启，刮削重试会拖过客户端窗口）
-          return later(function () { attempt(tries + 1); }, 300);
+    translateTexts(texts, function (outs) {
+      try {
+        if (outs) {
+          chunk.forEach(function (tk, i) {
+            const v = outs[i];
+            if (v == null || String(v).trim() === '') { tk.e.ok = false; return; }
+            tk.x._out = String(v).trim();
+          });
+        } else {
+          chunk.forEach(function (tk) { tk.e.ok = false; });
         }
-        try {
-          if (outs) {
-            chunk.forEach(function (tk, i) {
-              const v = outs[i];
-              if (v == null || String(v).trim() === '') { tk.e.ok = false; return; }
-              tk.x._outs[tk.si] = String(v).trim();
-            });
-          } else {
-            chunk.forEach(function (tk) { tk.e.ok = false; });
-          }
-        } catch (err) { log('translate apply error ' + err); chunk.forEach(function (tk) { tk.e.ok = false; }); }
-        if (--left <= 0) {
-          try { flushEntries(); } catch (err) { log('translate apply error ' + err); }
-          return done();
-        }
-        run();
-      }, timeoutMs);
-    };
-    attempt(0);
+      } catch (err) { log('translate apply error ' + err); chunk.forEach(function (tk) { tk.e.ok = false; }); }
+      if (--left <= 0) {
+        try { flushEntries(); } catch (err) { log('translate apply error ' + err); }
+        return done();
+      }
+      run();
+    }, timeoutMs);
   };
   const n = Math.min(concurrency, chunks.length);
   for (let i = 0; i < n; i++) run();
@@ -1669,19 +1528,14 @@ function buildEntity(meta, item, forceCode, forceId) {
     if (!rest || /^[\s；;：:]/.test(rest)) bareTitle = rest.replace(/^[\s；;：:-]+/, '');
   }
   const codeTitle = meta.code ? (bareTitle ? meta.code + ' ' + bareTitle : meta.code) : bareTitle;
-  // SenPlayer 简介弹窗会把 title 以 [title] 形式拼在 overview 前（实测确认，与 originalTitle 无关），
-  // 故 overview 不再放番号+标题，否则番号标题会在弹窗里出现两遍。
-  // 按需求去掉片商/系列——overview 只保留简介正文（简介：summary），不再写 片商：X；系列：X。
-  const overviewParts = [];
-  // 简介正文纳入翻译——优先用译文（tv('summary')），未翻译/关闭时回退原文。
-  // 译文/原文都过同一份 flattenSummary（幂等），保证显示与送翻的文本一致、且始终单行。
-  const summaryText = flattenSummary(tv('summary', null, meta.summary));
-  if (summaryText) overviewParts.push(summaryText.indexOf('简介：') === 0 ? summaryText : '简介：' + summaryText);
+  // SenPlayer 简介弹窗会把 title 以 [title] 形式拼在 overview 前（实测确认，与 originalTitle 无关）。
+  // 按需求 summary 不再翻译、也不再写入 SenPlayer 简介：overview 恒为空，
+  //   弹窗只显示 SenPlayer 自拼的标题，不再出现「简介：...」。
   const now = Date.now();
   // 标题 = 番号 + 标题 + 分类（番号与标题空格分隔；分类 • 分隔）。
   let displayTitle = codeTitle;
   if (genreStr) displayTitle += ' ' + genreStr;
-  let displayOverview = overviewParts.join('；'); // 全缺失时为空，弹窗只剩 SenPlayer 自拼的 [title]，不回填标题免重复
+  let displayOverview = ''; // 不写简介，弹窗只剩 SenPlayer 自拼的 [title]
   // 标题/overview 里出现本片演员原名时替换为规范名（只替换本片演员，长名优先防部分重叠）。
   const aliasMap = meta._aliasMap || {};
   const aliasPairs = Object.keys(aliasMap)
@@ -2956,7 +2810,7 @@ function handleRetranslate() {
   later(function () { finish(true); }, RETRANS_WATCHDOG_MS);
   translateMetas(metas, function () { finish(false); },
     TRANS_TIMEOUT_RETRANS_MS, { batchSize: RETRANS_BATCH, concurrency: RETRANS_CONCURRENCY,
-      maxChars: RETRANS_MAX_CHARS, ignoreFailCooldown: true, longRetry: TRANS_LONG_RETRY });
+      maxChars: RETRANS_MAX_CHARS, ignoreFailCooldown: true });
 }
 
 migrateOldCache();
