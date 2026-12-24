@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.23 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.24 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,7 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.24：overview 由单个空格改为句号「。」占位（空格会被 SenPlayer 裁掉导致仍不显示）。
 //   v4.9.23：overview 改为单个空格占位——SenPlayer 自己会拼标题，回填番号/标题/类别会重复；
 //           summary 仍不翻译/不写入简介，同时保持 overview 非空以免详情区整块不显示。
 //   v4.9.22：修复详情区全不显示——overview 不能为空；summary 仍不翻译/不写入简介，
@@ -1534,13 +1535,13 @@ function buildEntity(meta, item, forceCode, forceId) {
   const codeTitle = meta.code ? (bareTitle ? meta.code + ' ' + bareTitle : meta.code) : bareTitle;
   // SenPlayer 简介弹窗会把 title 以 [title] 形式拼在 overview 前（实测确认，与 originalTitle 无关）。
   // summary 不再翻译、也不再写入 SenPlayer 简介，但 overview 必须非空，否则 SenPlayer 详情区
-  //   整个信息块（番号/标题/类别）都不显示。SenPlayer 还会自己拼一次标题，故这里只放一个空格占位，
-  //   既满足非空要求、又不再重复显示番号/标题/类别或简介正文。
+  //   整个信息块（番号/标题/类别）都不显示。SenPlayer 还会自己拼一次标题，空格可能被裁剪，
+  //   故这里放一个句号占位：既满足非空要求、又不再重复显示番号/标题/类别或简介正文。
   const now = Date.now();
   // 标题 = 番号 + 标题 + 分类（番号与标题空格分隔；分类 • 分隔）。
   let displayTitle = codeTitle;
   if (genreStr) displayTitle += ' ' + genreStr;
-  let displayOverview = ' ';
+  let displayOverview = '。';
   // 标题/overview 里出现本片演员原名时替换为规范名（只替换本片演员，长名优先防部分重叠）。
   const aliasMap = meta._aliasMap || {};
   const aliasPairs = Object.keys(aliasMap)
