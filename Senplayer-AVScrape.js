@@ -1,4 +1,4 @@
-// Senplayer-AVScrape.js v4.9.21 — LOON 脚本（http-request + http-response 共用）
+// Senplayer-AVScrape.js v4.9.22 — LOON 脚本（http-request + http-response 共用）
 //
 // 刮削源：MetaTube Server JSON API。
 //   后端：MT_SERVERS 数组，按顺序使用；第一个连不上/报错自动切换下一个（请求级重试 + 故障冷却持久化）。
@@ -10,6 +10,8 @@
 //   缓存按番号分片（smt_v11_<番号>），避免上千部时反复序列化导致 LOON 内存溢出。
 //   实体标识 revision 31 / 图片后缀 -v311 / 缓存键 smt_v11_*。
 //   缓存有效期不限时（CACHE_UNLIMITED，仅 /clear 或脏缓存自检淘汰）。
+//   v4.9.22：修复详情区全不显示——overview 不能为空；summary 仍不翻译/不写入简介，
+//           但 overview 回填「番号 / 标题 / 类别」，恢复 SenPlayer 详情区信息显示。
 //   v4.9.21：summary 不再翻译、也不再写入 SenPlayer 简介（overview 恒为空）；
 //           移除 translatedTextOk 校验相关代码及长简介拆段/分段缓存(_segT)/重试逻辑，
 //           翻译仅保留 title 与 categories，失败只按请求失败/超时/空译文判定（分类残留假名仍由
@@ -1529,13 +1531,17 @@ function buildEntity(meta, item, forceCode, forceId) {
   }
   const codeTitle = meta.code ? (bareTitle ? meta.code + ' ' + bareTitle : meta.code) : bareTitle;
   // SenPlayer 简介弹窗会把 title 以 [title] 形式拼在 overview 前（实测确认，与 originalTitle 无关）。
-  // 按需求 summary 不再翻译、也不再写入 SenPlayer 简介：overview 恒为空，
-  //   弹窗只显示 SenPlayer 自拼的标题，不再出现「简介：...」。
+  // summary 不再翻译、也不再写入 SenPlayer 简介，但 overview 必须非空，否则 SenPlayer 详情区
+  //   整个信息块（番号/标题/类别）都不显示。这里只回填「番号 / 标题 / 类别」，不含简介正文。
   const now = Date.now();
   // 标题 = 番号 + 标题 + 分类（番号与标题空格分隔；分类 • 分隔）。
   let displayTitle = codeTitle;
   if (genreStr) displayTitle += ' ' + genreStr;
-  let displayOverview = ''; // 不写简介，弹窗只剩 SenPlayer 自拼的 [title]
+  const overviewParts = [];
+  if (meta.code) overviewParts.push('番号：' + meta.code);
+  if (translatedTitle) overviewParts.push('标题：' + translatedTitle);
+  if (genreStr) overviewParts.push('类别：' + genreStr);
+  let displayOverview = overviewParts.join('；');
   // 标题/overview 里出现本片演员原名时替换为规范名（只替换本片演员，长名优先防部分重叠）。
   const aliasMap = meta._aliasMap || {};
   const aliasPairs = Object.keys(aliasMap)
@@ -2623,7 +2629,7 @@ function handleStatus() {
     statusRow('搜索源', MT_FALLBACK ? (MT_PROVIDER || '服务端默认（跨源优先级）') : (MT_PROVIDER || '指定源未设置')) +
     statusRow('演员头像', MT_ACTOR_AVATAR ? '开启' : '关闭') +
     statusRow('演员名归一', ALIAS_ENABLED ? '开启（自建别名表，JavDB 显示名）' : '关闭') +
-    statusRow('翻译', (!translateEnabled() ? '关闭' : _deeplDisabled ? '已停用（失败）' : '开启 → ' + backendName() + '（标题/类别/简介正文 → ' + DEEPL_TARGET + '）') +
+    statusRow('翻译', (!translateEnabled() ? '关闭' : _deeplDisabled ? '已停用（失败）' : '开启 → ' + backendName() + '（标题/类别 → ' + DEEPL_TARGET + '）') +
       '　<span style="color:#888;font-size:12px">（' + (pluginTranslateArgAvailable() ? '插件设置开关' : '代码常量') + '）</span>') +
     statusRow('待翻译', !translateEnabled() ? '—（翻译关闭）' :
       (nRetrans ? '<b style="color:#e65100">' + nRetrans + ' 部</b>' : '无')) +
